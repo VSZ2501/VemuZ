@@ -25,6 +25,8 @@
     play_time?: number;
     favorite?: boolean;
     franchise?: string | null;
+    console?: string;
+    encrypted?: boolean;
   };
   type LaunchOptions = { fullscreen: boolean };
   type Settings = {
@@ -65,13 +67,30 @@
 
   type Tab = "consoles" | "library" | "settings";
   let view: Tab = $state("consoles");
-  let games: Game[] = $state([]);
+  // Tous les jeux, toutes consoles confondues
+  let allGames: Game[] = $state([]);
+  // Console ouverte dans la Bibliothèque et les Réglages
+  let activeConsole = $state("ds");
+  const gameConsole = (g: Game) => g.console ?? "ds";
+  // Clé de la jaquette en cache : le code pour la DS, « console/code » pour les autres (comme covers.rs)
+  const coverKey = (g: Game) => (gameConsole(g) === "ds" ? g.code : `${gameConsole(g)}/${g.code}`);
+  // Jeux de la console ouverte
+  let games = $derived(allGames.filter((g) => gameConsole(g) === activeConsole));
+  const countOf = (id: string) => allGames.filter((g) => gameConsole(g) === id).length;
+  let activeInfo = $derived(CONSOLES.find((c) => c.id === activeConsole) ?? CONSOLES[0]);
   let settings: Settings = $state({});
   let emus: EmuInfo[] = $state([]);
-  // Émulateur utilisé pour la DS (seule console jouable pour l'instant)
-  let dsEmu = $derived(emus.find((e) => e.console === "ds" && e.selected) ?? emus.find((e) => e.console === "ds"));
-  let dsId = $derived(dsEmu?.id);
-  let emuReady = $derived(!!dsEmu?.ok);
+  // Émulateur utilisé pour la console ouverte : celui choisi, sinon le conseillé
+  let curEmu = $derived(
+    emus.find((e) => e.console === activeConsole && e.selected) ?? emus.find((e) => e.console === activeConsole),
+  );
+  let curId = $derived(curEmu?.id);
+  let curEmus = $derived(emus.filter((e) => e.console === activeConsole));
+  // Consoles qui ont au moins un émulateur pris en charge
+  let playable = $derived(CONSOLES.filter((c) => emus.some((e) => e.console === c.id)));
+  let emuReady = $derived(!!curEmu?.ok);
+  // Extensions acceptées à l'ajout : jeux des consoles jouables, plus les archives
+  let gameExtensions = $derived([...new Set(playable.flatMap((c) => c.files ?? [])), "zip", "7z"]);
   let message = $state("");
   // Jaquettes en cache : code du jeu vers URL affichable
   let covers: Record<string, string> = $state({});
@@ -128,7 +147,7 @@
     // Même valeur que la détection : on garde le mode automatique
     const auto = detectFranchise(label(g)) ?? "";
     try {
-      games = await invoke<Game[]>("set_franchise", { path: g.path, franchise: value === auto ? "" : value });
+      allGames = await invoke<Game[]>("set_franchise", { path: g.path, franchise: value === auto ? "" : value });
       if (sheet?.path === g.path) sheet = games.find((x) => x.path === g.path) ?? null;
     } catch (e) {
       message = errText(e);
@@ -164,7 +183,7 @@
 
   async function toggleFavorite(g: Game) {
     try {
-      games = await invoke<Game[]>("set_favorite", { path: g.path, favorite: !g.favorite });
+      allGames = await invoke<Game[]>("set_favorite", { path: g.path, favorite: !g.favorite });
       if (sheet?.path === g.path) sheet = games.find((x) => x.path === g.path) ?? null;
     } catch (e) {
       message = errText(e);
@@ -246,11 +265,14 @@
     settings = await invoke<Settings>("get_settings");
     if (settings.theme === "dark" || settings.theme === "light" || settings.theme === "system") theme = settings.theme;
     emus = await invoke<EmuInfo[]>("list_emulators");
-    games = await invoke<Game[]>("list_games");
+    allGames = await invoke<Game[]>("list_games");
     // Fenêtre recréée après un jeu : retour sur la vue d'avant, jeu lancé sélectionné
     const resume = await invoke<{ view: string; game: string | null } | null>("get_resume");
     if (resume && (resume.view === "consoles" || resume.view === "library" || resume.view === "settings")) {
       view = resume.view;
+      // Rouvre la bibliothèque de la console du jeu lancé
+      const played = allGames.find((g) => g.path === resume.game);
+      if (played) activeConsole = selectedId = gameConsole(played);
       if (resume.game) {
         await tick();
         document.querySelector<HTMLElement>(`.card[data-path="${CSS.escape(resume.game)}"] > .box`)?.focus();
@@ -263,7 +285,7 @@
       covers[e.payload.code] = convertFileSrc(e.payload.path);
     });
     await listen<string>("covers-error", (e) => (message = e.payload));
-    await listen("games-updated", async () => (games = await invoke<Game[]>("list_games")));
+    await listen("games-updated", async () => (allGames = await invoke<Game[]>("list_games")));
   });
 
   // Dossiers où les émulateurs d'une console semblent installés (panneau de configuration)
@@ -287,7 +309,7 @@
     }
   }
 
-  async function chooseEmuDir(e: EmuInfo | undefined = dsEmu) {
+  async function chooseEmuDir(e: EmuInfo | undefined = curEmu) {
     if (!e) return;
     const { id, name } = e;
     const dir = await open({ directory: true, title: `Dossier de ${name}` });
@@ -302,6 +324,7 @@
       if (setup) {
         // Depuis le panneau : cet émulateur devient celui de la console, puis la bibliothèque s'ouvre
         if (info && !info.selected) emus = await invoke<EmuInfo[]>("set_console_emulator", { console: setup, emu });
+        activeConsole = setup;
         setup = null;
         message = `${name} est prêt. Ajoute maintenant tes jeux.`;
         go("library");
@@ -327,12 +350,11 @@
   let advItems = $derived((schema ?? []).filter((s) => s.advanced));
   // Préréglage dont toutes les valeurs correspondent aux réglages actuels
   let activePreset = $derived(presets.find((p) => Object.entries(p.values).every(([k, v]) => vals[k] === v))?.id);
-  let dsEmus = $derived(emus.filter((e) => e.console === "ds"));
 
   async function applyPreset(p: Preset) {
-    if (!dsId) return;
+    if (!curId) return;
     try {
-      vals = await invoke<Record<string, any>>("set_emulator_settings", { emu: dsId, values: p.values });
+      vals = await invoke<Record<string, any>>("set_emulator_settings", { emu: curId, values: p.values });
       message = "";
     } catch (e) {
       message = errText(e);
@@ -380,22 +402,22 @@
   }
 
   // Format des touches de l'émulateur choisi (capture, noms, valeurs conseillées)
-  let codec = $derived(dsEmu?.bindings ? CODECS[dsEmu.bindings] : undefined);
+  let codec = $derived(curEmu?.bindings ? CODECS[curEmu.bindings] : undefined);
   // Boutons et raccourcis réglables dans cet émulateur, dans l'ordre d'affichage
   const rowsFor = (map: Record<string, number>) =>
     KEY_ROWS.map((g) => ({ ...g, items: g.items.filter((i) => i.name in map) })).filter((g) => g.items.length > 0);
 
   // Clavier et manette dans le même emplacement : un côté modifié change l'autre
   async function refreshShared(kind: "keyboard" | "pad") {
-    if (!codec?.shared || !dsId) return;
-    const other = await invoke<Record<string, number>>("get_bindings", { emu: dsId, kind });
+    if (!codec?.shared || !curId) return;
+    const other = await invoke<Record<string, number>>("get_bindings", { emu: curId, kind });
     if (kind === "keyboard") keys = other;
     else joy = other;
   }
 
   async function saveKeys(next: Record<string, number>) {
     try {
-      keys = await invoke<Record<string, number>>("set_bindings", { emu: dsEmu?.id, kind: "keyboard", keys: next });
+      keys = await invoke<Record<string, number>>("set_bindings", { emu: curEmu?.id, kind: "keyboard", keys: next });
       await refreshShared("pad");
     } catch (e) {
       message = errText(e);
@@ -461,7 +483,7 @@
 
   async function saveJoy(next: Record<string, number>) {
     try {
-      joy = await invoke<Record<string, number>>("set_bindings", { emu: dsEmu?.id, kind: "pad", keys: next });
+      joy = await invoke<Record<string, number>>("set_bindings", { emu: curEmu?.id, kind: "pad", keys: next });
       await refreshShared("keyboard");
     } catch (e) {
       message = errText(e);
@@ -546,13 +568,13 @@
   }
 
   async function reloadEmu() {
-    if (dsId) await loadEmu(dsId);
+    if (curId) await loadEmu(curId);
   }
 
   async function saveEmu() {
-    if (!schema || !dsId) return;
+    if (!schema || !curId) return;
     try {
-      vals = await invoke<Record<string, any>>("set_emulator_settings", { emu: dsId, values: { ...vals } });
+      vals = await invoke<Record<string, any>>("set_emulator_settings", { emu: curId, values: { ...vals } });
       message = "";
     } catch (e) {
       message = errText(e);
@@ -562,13 +584,13 @@
 
   // Recharge les réglages à chaque ouverture de la vue Réglages (ou changement d'émulateur)
   $effect(() => {
-    if (view === "settings" && emuReady && dsId) loadEmu(dsId);
+    if (view === "settings" && emuReady && curId) loadEmu(curId);
   });
 
   async function saveFullscreen(fullscreen: boolean) {
-    if (!dsId) return;
+    if (!curId) return;
     try {
-      emus = await invoke<EmuInfo[]>("set_launch_options", { emu: dsId, options: { fullscreen } });
+      emus = await invoke<EmuInfo[]>("set_launch_options", { emu: curId, options: { fullscreen } });
     } catch (e) {
       message = errText(e);
     }
@@ -585,7 +607,7 @@
   async function openEmulator() {
     message = "";
     try {
-      await invoke("open_emulator", { emu: dsId });
+      await invoke("open_emulator", { emu: curId });
       await invoke("sleep_window", { view, game: null });
     } catch (e) {
       message = errText(e);
@@ -596,7 +618,7 @@
     const sel = await open({
       multiple: true,
       title: "Ajouter des jeux",
-      filters: [{ name: "Jeux Nintendo DS (.nds, .zip, .7z)", extensions: ["nds", "zip", "7z"] }],
+      filters: [{ name: `Jeux (${gameExtensions.map((x) => "." + x).join(", ")})`, extensions: gameExtensions }],
     });
     if (!sel) return;
     await addPaths(Array.isArray(sel) ? sel : [sel]);
@@ -614,16 +636,15 @@
     if (adding) return;
     adding = true;
     message = "Ajout en cours…";
-    const before = games.length;
+    const before = new Set(allGames.map((g) => g.path));
     try {
-      games = await invoke<Game[]>("add_paths", { paths });
-      const n = games.length - before;
+      allGames = await invoke<Game[]>("add_paths", { paths });
+      const added = allGames.filter((g) => !before.has(g.path));
+      const n = added.length;
+      // Tous les nouveaux jeux sont d'une autre console : on ouvre sa bibliothèque
+      if (n > 0 && !added.some((g) => gameConsole(g) === activeConsole)) activeConsole = gameConsole(added[0]);
       message =
-        n > 1
-          ? `${n} jeux ajoutés.`
-          : n === 1
-            ? "1 jeu ajouté."
-            : "Aucun nouveau jeu Nintendo DS trouvé dans ces fichiers.";
+        n > 1 ? `${n} jeux ajoutés.` : n === 1 ? "1 jeu ajouté." : "Aucun nouveau jeu trouvé dans ces fichiers.";
     } catch (e) {
       message = errText(e);
     } finally {
@@ -653,7 +674,7 @@
   async function update(cmd: string, args: Record<string, unknown>) {
     const before = games.length;
     try {
-      games = await invoke<Game[]>(cmd, args);
+      allGames = await invoke<Game[]>(cmd, args);
       const n = games.length - before;
       message = n > 0 ? `${n} jeu(x) ajouté(s).` : "";
     } catch (e) {
@@ -721,10 +742,13 @@
 
   async function exportSave() {
     if (!sheet || !sheetInfo?.save) return;
+    // Fichier : même extension que l'émulateur (.sav, .dsv). Dossier (3DS) : archive .zip au nom du jeu
+    const id = sheetInfo.save.id;
+    const ext = id.includes(".") ? id.split(".").pop()! : "zip";
     const dest = await save({
       title: "Exporter la sauvegarde",
-      defaultPath: sheetInfo.save.id,
-      filters: [{ name: "Sauvegarde Nintendo DS", extensions: ["sav"] }],
+      defaultPath: ext === "zip" ? `${label(sheet).replace(/[\\/:*?"<>|]/g, "")}.zip` : id,
+      filters: [{ name: ext === "zip" ? "Archive zip" : "Sauvegarde", extensions: [ext] }],
     });
     if (!dest) return;
     try {
@@ -825,6 +849,7 @@
   function openConsole(id: string) {
     selectedId = id;
     const state = consoleState(id);
+    if (state !== "soon") activeConsole = id;
     if (state === "ready") {
       go("library");
     } else if (state === "soon") {
@@ -1034,7 +1059,7 @@
       tx: innerWidth / 2 - (x + w / 2),
       ty: innerHeight / 2 - (y + h / 2),
       from: r ? 1 : 0.6,
-      src: covers[g.code],
+      src: covers[coverKey(g)],
       letter: label(g).trim().charAt(0).toUpperCase(),
       title: label(g),
     };
@@ -1054,7 +1079,7 @@
     await invoke("sleep_window", { view, game: g.path }).catch(() => {});
     launching = null;
     ghost = null;
-    games = await invoke<Game[]>("list_games");
+    allGames = await invoke<Game[]>("list_games");
   }
 </script>
 
@@ -1087,13 +1112,14 @@
       disabled={!emuReady}
       title="{g.code}&#10;{g.path}"
     >
-      {#if covers[g.code]}
-        <img src={covers[g.code]} alt={label(g)} loading="lazy" decoding="async" />
+      {#if covers[coverKey(g)]}
+        <img src={covers[coverKey(g)]} alt={label(g)} loading="lazy" decoding="async" />
       {:else}
         <span class="ph" aria-hidden="true">{label(g).trim().charAt(0).toUpperCase()}</span>
       {/if}
     </button>
     {#if g.favorite}<span class="fav" title="Favori"><svg viewBox="0 0 16 16"><path d="M8 1.8l1.9 3.9 4.3.6-3.1 3 .7 4.3L8 11.6l-3.8 2 .7-4.3-3.1-3 4.3-.6z" /></svg></span>{/if}
+    {#if g.encrypted}<span class="locked" title="Jeu chiffré : voir sa fiche">Chiffré</span>{/if}
     {#if editing === g.path}
       <input
         class="edit"
@@ -1170,7 +1196,7 @@
         <p class="home-sub">
           Sortie en {selected.year}.
           {#if consoleState(selected.id) === "ready"}
-            Jouable avec {consoleEmu(selected.id)?.name}, {games.length} {games.length > 1 ? "jeux" : "jeu"} dans ta bibliothèque.
+            Jouable avec {consoleEmu(selected.id)?.name}, {countOf(selected.id)} {countOf(selected.id) > 1 ? "jeux" : "jeu"} dans ta bibliothèque.
           {:else if consoleState(selected.id) === "lost"}
             {consoleEmu(selected.id)?.name} est introuvable dans son dossier : ouvre la console pour le retrouver.
           {:else if consoleState(selected.id) === "setup"}
@@ -1194,7 +1220,7 @@
               <svg class="tile-art" viewBox="0 0 64 48" aria-hidden="true">{@html c.draw}</svg>
               <span class="tile-name">{c.name}</span>
               {#if consoleState(c.id) === "ready"}
-                <span class="tile-state">{games.length} {games.length > 1 ? "jeux" : "jeu"}</span>
+                <span class="tile-state">{countOf(c.id)} {countOf(c.id) > 1 ? "jeux" : "jeu"}</span>
               {:else if consoleState(c.id) === "soon"}
                 <span class="tile-state">Bientôt</span>
               {:else}
@@ -1207,7 +1233,7 @@
     </div>
   {:else if view === "library"}
     <div class="lib-head">
-      <h1>Nintendo DS</h1>
+      <h1>{activeInfo.name}</h1>
       {#if games.length > 0}
         <span class="count">
           {shown.length === games.length && !favOnly ? games.length : `${shown.length} sur ${games.length}`}
@@ -1261,18 +1287,18 @@
 
       {#if !emuReady}
         <p class="note">
-          {consoleState("ds") === "lost"
-            ? `${dsEmu?.name} est introuvable : retrouve son dossier pour lancer un jeu.`
+          {consoleState(activeConsole) === "lost"
+            ? `${curEmu?.name} est introuvable : retrouve son dossier pour lancer un jeu.`
             : "Choisis un émulateur pour lancer tes jeux."}
-          <button onclick={() => openSetup("ds")}>Configurer</button>
+          <button onclick={() => openSetup(activeConsole)}>Configurer</button>
         </p>
       {/if}
 
       {#if resume}
         <div class="resume">
           <div class="resume-cover">
-            {#if covers[resume.code]}
-              <img src={covers[resume.code]} alt="" />
+            {#if covers[coverKey(resume)]}
+              <img src={covers[coverKey(resume)]} alt="" />
             {:else}
               <span>{label(resume).trim().charAt(0).toUpperCase()}</span>
             {/if}
@@ -1318,15 +1344,27 @@
       <h1>Réglages</h1>
 
       <section>
-        <h2>Nintendo DS</h2>
+        <h2>{activeInfo.name}</h2>
         <div class="rows">
+          {#if playable.length > 1}
+            <div class="row">
+              <span class="lbl">Console<small>Les réglages ci-dessous concernent cette console.</small></span>
+              <div class="seg" role="group" aria-label="Console">
+                {#each playable as c (c.id)}
+                  <button class:on={activeConsole === c.id} aria-pressed={activeConsole === c.id} onclick={() => (activeConsole = c.id)}>
+                    {c.name}
+                  </button>
+                {/each}
+              </div>
+            </div>
+          {/if}
           <label class="row">
             <span class="lbl">
               Émulateur
               <small>Celui qui lance tes jeux DS. Ses réglages s'affichent plus bas.</small>
             </span>
-            <select value={dsId} onchange={(e) => chooseEmulator("ds", e.currentTarget.value)}>
-              {#each dsEmus as e (e.id)}
+            <select value={curId} onchange={(e) => chooseEmulator(activeConsole, e.currentTarget.value)}>
+              {#each curEmus as e (e.id)}
                 <option value={e.id}>{e.name}{e.recommended ? " (conseillé)" : ""}</option>
               {/each}
             </select>
@@ -1334,14 +1372,14 @@
           <div class="row">
             <span class="lbl">
               Dossier
-              <small><code>{dsEmu?.dir ?? "non défini"}</code></small>
+              <small><code>{curEmu?.dir ?? "non défini"}</code></small>
             </span>
             <button onclick={() => chooseEmuDir()}>Choisir le dossier</button>
           </div>
           <p class="status" class:ok={emuReady} class:ko={!emuReady}>
             <span class="dot"></span>{emuReady
               ? "Exécutable trouvé"
-              : `Exécutable introuvable : choisis le dossier de ${dsEmu?.name ?? "l'émulateur"}.`}
+              : `Exécutable introuvable : choisis le dossier de ${curEmu?.name ?? "l'émulateur"}.`}
           </p>
         </div>
       </section>
@@ -1353,16 +1391,16 @@
             <span class="lbl">Plein écran</span>
             <input
               type="checkbox"
-              checked={dsEmu?.options.fullscreen ?? false}
+              checked={curEmu?.options.fullscreen ?? false}
               onchange={(e) => saveFullscreen(e.currentTarget.checked)}
             />
           </label>
           <div class="row">
             <span class="lbl">
               Configuration avancée
-              <small>Ouvre {dsEmu?.name ?? "l'émulateur"} seul, par exemple pour régler une manette.</small>
+              <small>Ouvre {curEmu?.name ?? "l'émulateur"} seul, par exemple pour régler une manette.</small>
             </span>
-            <button onclick={openEmulator} disabled={!emuReady}>Ouvrir {dsEmu?.name ?? "l'émulateur"}</button>
+            <button onclick={openEmulator} disabled={!emuReady}>Ouvrir {curEmu?.name ?? "l'émulateur"}</button>
           </div>
           <label class="row">
             <span class="lbl">
@@ -1459,7 +1497,7 @@
                 <p class="hint">
                   Clique sur un bouton puis appuie sur la touche voulue (Échap annule).
                   {#if codec?.shared}
-                    {dsEmu?.name} ne garde qu'une commande par bouton : choisir une touche remplace le bouton de manette.
+                    {curEmu?.name} ne garde qu'une commande par bouton : choisir une touche remplace le bouton de manette.
                   {/if}
                   {#if codec?.keyNote}{codec.keyNote}{/if}
                 </p>
@@ -1494,7 +1532,7 @@
 
           {#if joy}
             <section>
-              <h2>Manette dans {dsEmu?.name}</h2>
+              <h2>Manette dans {curEmu?.name}</h2>
               <div class="rows">
                 <p class="status" class:ok={!!padKind}>
                   <span class="dot"></span>{padKind ? `${PAD_TYPE_LABEL[padKind]} détectée` : "Aucune manette détectée : branche-la et appuie sur un bouton."}
@@ -1502,7 +1540,11 @@
                 <p class="hint">
                   Clique sur un bouton de la DS, puis appuie sur le bouton voulu de ta manette ou pousse un stick (Échap
                   annule).
-                  {#if codec?.shared}
+                  {#if curEmu?.id === "azahar"}
+                    Azahar ne garde qu'une commande par bouton : choisir un bouton de manette remplace la touche du
+                    clavier. Les boutons sont reconnus de la même façon sur toutes les manettes. Pour le pad circulaire,
+                    pousse le stick voulu.
+                  {:else if codec?.shared}
                     DeSmuME ne garde qu'une commande par bouton : choisir un bouton de manette remplace la touche du
                     clavier. Il lit la manette avec DirectInput : vérifie une fois avec « Tester dans DeSmuME ».
                   {:else}
@@ -1532,19 +1574,21 @@
                     {/each}
                   </div>
                 {/each}
-                <div class="row">
-                  <span class="lbl">Directions<small>Utilisées par « Valeurs conseillées ».</small></span>
-                  <div class="seg" role="group" aria-label="Directions">
-                    <button class:on={dpadOn} aria-pressed={dpadOn} onclick={() => setPadDirs("dpad")}>Croix</button>
-                    <button class:on={padDirs === "stick"} aria-pressed={padDirs === "stick"} onclick={() => setPadDirs("stick")}>Stick gauche</button>
-                    {#if codec?.bothDirections}
-                      <button class:on={padDirs === "both"} aria-pressed={padDirs === "both"} onclick={() => setPadDirs("both")}>Les deux</button>
-                    {/if}
+                {#if codec?.directions}
+                  <div class="row">
+                    <span class="lbl">Directions<small>Utilisées par « Valeurs conseillées ».</small></span>
+                    <div class="seg" role="group" aria-label="Directions">
+                      <button class:on={dpadOn} aria-pressed={dpadOn} onclick={() => setPadDirs("dpad")}>Croix</button>
+                      <button class:on={padDirs === "stick"} aria-pressed={padDirs === "stick"} onclick={() => setPadDirs("stick")}>Stick gauche</button>
+                      {#if codec?.bothDirections}
+                        <button class:on={padDirs === "both"} aria-pressed={padDirs === "both"} onclick={() => setPadDirs("both")}>Les deux</button>
+                      {/if}
+                    </div>
                   </div>
-                </div>
+                {/if}
                 <div class="kreset sheet-acts">
                   <button onclick={() => codec && saveJoy(codec.padSuggested(padKind ?? "xbox", padDirs))}>Valeurs conseillées</button>
-                  <button onclick={openEmulator} disabled={!emuReady}>Tester dans {dsEmu?.name}</button>
+                  <button onclick={openEmulator} disabled={!emuReady}>Tester dans {curEmu?.name}</button>
                 </div>
               </div>
             </section>
@@ -1557,7 +1601,7 @@
                 <div class="row">
                   <span class="lbl">
                     Réglages avancés
-                    <small>Pour ajuster finement {dsEmu?.name}. Les valeurs par défaut conviennent à la plupart des jeux.</small>
+                    <small>Pour ajuster finement {curEmu?.name}. Les valeurs par défaut conviennent à la plupart des jeux.</small>
                   </span>
                   <button aria-expanded={showAdvanced} onclick={() => (showAdvanced = !showAdvanced)}>
                     {showAdvanced ? "Masquer" : "Afficher"}
@@ -1666,8 +1710,8 @@
   <div class="sheet" role="dialog" aria-modal="true" aria-label={label(sheet)} tabindex="-1" transition:slide={{ x: 440, duration: 360 }}>
     <div class="sheet-head">
       <div class="sheet-cover">
-        {#if covers[sheet.code]}
-          <img src={covers[sheet.code]} alt="" />
+        {#if covers[coverKey(sheet)]}
+          <img src={covers[coverKey(sheet)]} alt="" />
         {:else}
           <span>{label(sheet).trim().charAt(0).toUpperCase()}</span>
         {/if}
@@ -1687,6 +1731,13 @@
         <svg viewBox="0 0 16 16"><path d="M4 4l8 8M12 4l-8 8" /></svg>
       </button>
     </div>
+
+    {#if sheet.encrypted}
+      <p class="status ko">
+        <span class="dot"></span>Ce jeu est chiffré. La plupart des émulateurs 3DS ne savent l'ouvrir que déchiffré, et
+        VemuZ ne peut pas le déchiffrer.
+      </p>
+    {/if}
 
     <h3>Parties</h3>
     <ul class="sheet-list">
@@ -2806,6 +2857,22 @@
     background: var(--chip);
     color: var(--accent);
     pointer-events: none;
+  }
+  /* Jeu chiffré : petite étiquette sur la jaquette, à côté de l'étoile s'il y en a une */
+  .locked {
+    position: absolute;
+    top: 6px;
+    left: 6px;
+    padding: 3px 8px;
+    border-radius: 999px;
+    background: var(--chip);
+    color: var(--warn);
+    font-size: 11px;
+    font-weight: 600;
+    pointer-events: none;
+  }
+  .fav + .locked {
+    left: 36px;
   }
 
   /* Bandeau Reprendre : la dernière partie */

@@ -1,5 +1,6 @@
 //! Interface commune à tous les émulateurs et registre des connecteurs.
 
+use crate::azahar::Azahar;
 use crate::desmume::DeSmuME;
 use crate::melonds::MelonDs;
 use crate::saves::SaveLayout;
@@ -124,7 +125,7 @@ pub trait Emulator: Sync {
 
 /// Tous les connecteurs. Pour chaque console, le premier listé est l'émulateur conseillé.
 pub fn all() -> &'static [&'static dyn Emulator] {
-    &[&MelonDs, &DeSmuME]
+    &[&MelonDs, &DeSmuME, &Azahar]
 }
 
 pub fn by_id(id: &str) -> Option<&'static dyn Emulator> {
@@ -238,6 +239,7 @@ mod tests {
         ids.dedup();
         assert_eq!(ids.len(), n, "identifiants uniques");
         assert_eq!(recommended("ds").map(|e| e.id()), Some("melonds"));
+        assert_eq!(recommended("3ds").map(|e| e.id()), Some("azahar"));
         // Chaque réglage déclaré a une valeur lisible et des identifiants uniques
         for e in all() {
             let schema = e.settings_schema();

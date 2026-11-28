@@ -67,6 +67,10 @@ export function toQt(e: KeyboardEvent): number | null {
 /** Nom lisible d'un code Qt. */
 export function qtName(code: number): string {
   if (code < 0) return "Non assignée";
+  // Modificateurs Qt (raccourcis d'Azahar réglés dans l'émulateur, par exemple Ctrl+M)
+  const MODS: [number, string][] = [[0x04000000, "Ctrl+"], [0x08000000, "Alt+"], [0x02000000, "Maj+"]];
+  const mods = MODS.filter(([bit]) => code & bit).map(([, n]) => n).join("");
+  if (mods) return mods + qtName(code & ~0x0e000000);
   const pad = (code & KEYPAD) !== 0;
   const base = code & ~KEYPAD;
   const name = NAMES[base] ?? (base > 0 && base < 0x10000 ? String.fromCodePoint(base) : `Touche ${code}`);
@@ -110,6 +114,21 @@ export const KEY_ROWS: { title: string; items: { name: string; label: string }[]
       { name: "R", label: "R" },
       { name: "Start", label: "Start" },
       { name: "Select", label: "Select" },
+      // 3DS seulement (filtrés selon ce que renvoie le connecteur)
+      { name: "ZL", label: "ZL" },
+      { name: "ZR", label: "ZR" },
+      { name: "Home", label: "Home" },
+    ],
+  },
+  {
+    title: "Pad circulaire",
+    items: [
+      { name: "Circle_Up", label: "Haut" },
+      { name: "Circle_Down", label: "Bas" },
+      { name: "Circle_Left", label: "Gauche" },
+      { name: "Circle_Right", label: "Droite" },
+      { name: "CirclePad", label: "Pad circulaire" },
+      { name: "CStick", label: "Stick C (New 3DS)" },
     ],
   },
   {
@@ -123,6 +142,7 @@ export const KEY_ROWS: { title: string; items: { name: string; label: string }[]
       // Seulement dans les émulateurs qui les proposent (DeSmuME)
       { name: "HK_SpeedUp", label: "Accélérer" },
       { name: "HK_SpeedDown", label: "Ralentir" },
+      { name: "HK_LayoutToggle", label: "Changer de disposition" },
     ],
   },
 ];

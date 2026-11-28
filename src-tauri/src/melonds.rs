@@ -248,7 +248,7 @@ impl Emulator for MelonDs {
 
     fn save_layout(&self, dir: &Path) -> SaveLayout {
         let (save_dir, state_dir) = cfg::config_path(dir).map(|c| cfg::asset_dirs(&c, dir)).unwrap_or((None, None));
-        SaveLayout { save_dir, state_dir, save_ext: "sav", state_ext: "ml" }
+        SaveLayout::file(save_dir, state_dir, "sav", "ml")
     }
 }
 

@@ -335,12 +335,12 @@ impl Emulator for DeSmuME {
 
     fn save_layout(&self, dir: &Path) -> SaveLayout {
         let ini = config_path(dir).ok().and_then(|p| Ini::load(&p).ok());
-        SaveLayout {
-            save_dir: Some(path_setting(ini.as_ref(), dir, "Battery", "Battery")),
-            state_dir: Some(path_setting(ini.as_ref(), dir, "States", "StateSlots")),
-            save_ext: "dsv",
-            state_ext: "ds",
-        }
+        SaveLayout::file(
+            Some(path_setting(ini.as_ref(), dir, "Battery", "Battery")),
+            Some(path_setting(ini.as_ref(), dir, "States", "StateSlots")),
+            "dsv",
+            "ds",
+        )
     }
 }
 

@@ -4,6 +4,7 @@
 import { SUGGESTED, qtName, toQt } from "./keys";
 import { sdlName, suggested as sdlSuggested, toSdl, type Directions, type PadInput, type PadType } from "./padmap";
 import { VK_SUGGESTED, diName, diSuggested, toDi, toVk, vkName } from "./desmume_keys";
+import { AZ_KEY_SUGGESTED, azPadName, azPadSuggested, toAzPad } from "./azahar_keys";
 
 export type Codec = {
   keyFromEvent: (e: KeyboardEvent) => number | null;
@@ -16,6 +17,8 @@ export type Codec = {
   shared: boolean;
   /** Une même touche peut combiner la croix et le stick */
   bothDirections: boolean;
+  /** Choix Croix ou Stick pour les directions conseillées */
+  directions: boolean;
   /** Précision affichée sous les touches du clavier */
   keyNote?: string;
 };
@@ -30,6 +33,7 @@ export const CODECS: Record<string, Codec> = {
     padSuggested: sdlSuggested,
     shared: false,
     bothDirections: true,
+    directions: true,
   },
   desmume: {
     keyFromEvent: toVk,
@@ -40,7 +44,21 @@ export const CODECS: Record<string, Codec> = {
     padSuggested: diSuggested,
     shared: true,
     bothDirections: false,
+    directions: true,
     keyNote:
       "L'avance rapide va aussi vite que ton PC le permet. Accélérer et Ralentir changent la vitesse du jeu par paliers (réglage Vitesse du jeu, dans Avancé).",
+  },
+  azahar: {
+    keyFromEvent: toQt,
+    keyName: qtName,
+    keySuggested: AZ_KEY_SUGGESTED,
+    padFromInput: toAzPad,
+    padName: azPadName,
+    padSuggested: azPadSuggested,
+    shared: true,
+    bothDirections: false,
+    directions: false,
+    keyNote:
+      "L'avance rapide suit le réglage Vitesse de l'avance rapide. Accélérer et Ralentir changent la vitesse du jeu (dans Avancé).",
   },
 };

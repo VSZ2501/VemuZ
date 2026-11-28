@@ -1,4 +1,5 @@
 mod archive;
+mod azahar;
 mod covers;
 mod desmume;
 mod emulator;
@@ -6,6 +7,7 @@ mod ini;
 mod melonds;
 mod melonds_config;
 mod rom;
+mod rom3ds;
 mod saves;
 mod storage;
 mod titles;
@@ -514,19 +516,23 @@ fn remove_game(app: AppHandle, state: State<AppState>, path: String) -> Result<V
 /// Où trouver les sauvegardes d'un jeu : fichier de sauvegarde, rangement de l'émulateur, dossier des copies.
 struct SaveCtx {
     save: Option<PathBuf>,
+    /// Identifiant 3DS du jeu
+    title_id: Option<String>,
     layout: saves::SaveLayout,
     backups: PathBuf,
 }
 
-/// Console d'un jeu. Seule la DS est prise en charge pour l'instant.
-fn game_console(_game: &str) -> &'static str {
-    "ds"
+/// Console d'un jeu de la bibliothèque (DS si le jeu est inconnu).
+fn game_console(state: &AppState, game: &str) -> String {
+    let games = state.games.lock().unwrap();
+    games.iter().find(|g| same_path(&g.path, game)).map_or_else(|| "ds".into(), |g| g.console.clone())
 }
 
 /// Émulateur utilisé pour un jeu et son dossier, s'il est configuré.
 fn game_emulator(state: &AppState, game: &str) -> Option<(&'static dyn Emulator, Option<PathBuf>)> {
+    let console = game_console(state, game);
     let s = state.settings.lock().unwrap();
-    let e = s.emulator_for(game_console(game))?;
+    let e = s.emulator_for(&console)?;
     Some((e, s.dir_of(e)))
 }
 
@@ -534,21 +540,22 @@ fn save_ctx(app: &AppHandle, state: &AppState, game: &str) -> Result<SaveCtx, St
     let layout = match game_emulator(state, game) {
         Some((e, Some(dir))) => e.save_layout(&dir),
         // Aucun émulateur configuré : convention de melonDS, à côté de la ROM
-        _ => saves::SaveLayout { save_dir: None, state_dir: None, save_ext: "sav", state_ext: "ml" },
+        _ => saves::SaveLayout::file(None, None, "sav", "ml"),
     };
-    let code = state
+    let (code, console, title_id) = state
         .games
         .lock()
         .unwrap()
         .iter()
         .find(|g| same_path(&g.path, game))
-        .map(|g| g.code.clone())
-        .unwrap_or_default();
+        .map(|g| (g.code.clone(), g.console.clone(), g.title_id.clone()))
+        .unwrap_or_else(|| (String::new(), "ds".into(), None));
     let game = Path::new(game);
     Ok(SaveCtx {
-        save: saves::save_file(game, &layout),
+        save: saves::save_file(game, title_id.as_deref(), &layout),
+        title_id,
         layout,
-        backups: backups_root(app)?.join(saves::backup_key(&code, game)),
+        backups: backups_root(app)?.join(saves::backup_key(&console, &code, game)),
     })
 }
 
@@ -569,13 +576,19 @@ fn auto_backup(app: &AppHandle, game: &str) {
 #[tauri::command]
 fn get_saves(app: AppHandle, state: State<AppState>, path: String) -> Result<saves::SaveInfo, String> {
     let ctx = save_ctx(&app, &state, &path)?;
-    Ok(saves::get(Path::new(&path), &ctx.layout, &ctx.backups))
+    Ok(saves::get(Path::new(&path), ctx.title_id.as_deref(), &ctx.layout, &ctx.backups))
 }
 
+/// Exporte la sauvegarde d'un jeu : copie du fichier, ou archive .zip si c'est un dossier (3DS).
 #[tauri::command]
 fn export_save(app: AppHandle, state: State<AppState>, path: String, dest: String) -> Result<(), String> {
-    let save = save_ctx(&app, &state, &path)?.save.filter(|p| p.is_file()).ok_or("Ce jeu n'a pas encore de sauvegarde.")?;
-    std::fs::copy(save, dest).map(|_| ()).map_err(|e| format!("Export impossible : {e}"))
+    let save = save_ctx(&app, &state, &path)?.save.filter(|p| p.exists()).ok_or("Ce jeu n'a pas encore de sauvegarde.")?;
+    if save.is_file() {
+        return std::fs::copy(save, dest).map(|_| ()).map_err(|e| format!("Export impossible : {e}"));
+    }
+    let (Some(dir), Some(name)) = (save.parent(), save.file_name()) else { return Err("Export impossible.".into()) };
+    let ok = archive::tar().arg("-a").arg("-cf").arg(&dest).arg("-C").arg(dir).arg(name).status().is_ok_and(|s| s.success());
+    if ok { Ok(()) } else { Err("Création de l'archive impossible.".into()) }
 }
 
 /// Toutes les sauvegardes existantes dans une archive .zip (créée avec tar.exe).
@@ -586,7 +599,9 @@ fn export_all_saves(app: AppHandle, state: State<AppState>, dest: String) -> Res
     cmd.arg("-a").arg("-cf").arg(&dest);
     let mut names: Vec<String> = Vec::new();
     for p in paths {
-        let Some(save) = save_ctx(&app, &state, &p)?.save.filter(|s| s.is_file()) else { continue };
+        let Some(save) = save_ctx(&app, &state, &p)?.save.filter(|s| s.exists()) else { continue };
+        // Dossier 3DS « <haut>/<bas>/data/00000001 » : on archive « <bas> » pour garder un nom unique par jeu
+        let save = if save.is_dir() { save.ancestors().nth(2).map(Path::to_path_buf).unwrap_or(save) } else { save };
         let (Some(dir), Some(name)) = (save.parent(), save.file_name()) else { continue };
         let name = name.to_string_lossy().into_owned();
         // Deux sauvegardes du même nom : seule la première entre dans l'archive

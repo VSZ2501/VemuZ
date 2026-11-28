@@ -1,3 +1,5 @@
+//! Titres complets des jeux, depuis les bases de GameTDB (une par console), rafraîchies tous les 30 jours.
+
 use crate::{covers, storage, AppState, GAMES_FILE};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
@@ -6,11 +8,15 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tauri::{AppHandle, Manager};
 
-const URL: &str = "https://www.gametdb.com/dstdb.txt";
+/// Console, adresse de la base, nom du fichier local
+const BASES: [(&str, &str, &str); 2] = [
+    ("ds", "https://www.gametdb.com/dstdb.txt", "dstdb.txt"),
+    ("3ds", "https://www.gametdb.com/3dstdb.txt", "3dstdb.txt"),
+];
 const MAX_AGE: Duration = Duration::from_secs(30 * 24 * 3600);
 
-fn file(app: &AppHandle) -> Result<PathBuf, String> {
-    Ok(storage::data_dir(app)?.join("dstdb.txt"))
+fn file(app: &AppHandle, name: &str) -> Result<PathBuf, String> {
+    Ok(storage::data_dir(app)?.join(name))
 }
 
 // La première ligne du fichier commence par "TITLES"
@@ -27,54 +33,69 @@ fn is_stale(path: &Path) -> bool {
         .is_none_or(|age| age > MAX_AGE)
 }
 
-/// Télécharge la base de titres si elle est absente ou ancienne.
-/// None si rien n'était à faire.
+/// Consoles présentes dans la bibliothèque.
+fn consoles_in_library(app: &AppHandle) -> HashSet<String> {
+    app.state::<AppState>().games.lock().unwrap().iter().map(|g| g.console.clone()).collect()
+}
+
+/// Télécharge les bases absentes ou anciennes, seulement pour les consoles de la bibliothèque.
+/// NoCurl si curl manque, None sinon.
 pub fn refresh(app: &AppHandle) -> Option<covers::Fetch> {
-    let path = file(app).ok()?;
-    if path.exists() && !is_stale(&path) {
-        return None;
+    let used = consoles_in_library(app);
+    for (console, url, name) in BASES {
+        if !used.contains(console) {
+            continue;
+        }
+        let Ok(path) = file(app, name) else { continue };
+        if path.exists() && !is_stale(&path) {
+            continue;
+        }
+        if let covers::Fetch::NoCurl = covers::fetch(url, &path, looks_valid) {
+            return Some(covers::Fetch::NoCurl);
+        }
     }
-    Some(covers::fetch(URL, &path, looks_valid))
+    None
 }
 
 /// Renseigne le titre complet des jeux qui n'en ont pas encore. Vrai si la liste a changé.
 pub fn apply(app: &AppHandle) -> bool {
-    let Ok(path) = file(app) else { return false };
-    let Ok(f) = File::open(path) else { return false };
     let state = app.state::<AppState>();
+    let mut changed = false;
+    for (console, _, name) in BASES {
+        let wanted: HashSet<String> = state
+            .games
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|g| g.console == console && !g.code.is_empty() && g.db_title.is_none())
+            .map(|g| g.code.clone())
+            .collect();
+        if wanted.is_empty() {
+            continue;
+        }
+        let Ok(f) = file(app, name).and_then(|p| File::open(p).map_err(|e| e.to_string())) else { continue };
 
-    let wanted: HashSet<String> = state
-        .games
-        .lock()
-        .unwrap()
-        .iter()
-        .filter(|g| !g.code.is_empty() && g.db_title.is_none())
-        .map(|g| g.code.clone())
-        .collect();
-    if wanted.is_empty() {
-        return false;
-    }
-
-    // Lecture ligne à ligne : on ne garde en mémoire que les codes utiles
-    let mut found: HashMap<String, String> = HashMap::new();
-    for line in BufReader::new(f).lines().map_while(Result::ok) {
-        if let Some((code, title)) = line.split_once(" = ")
-            && wanted.contains(code)
-        {
-            found.insert(code.to_string(), title.trim().to_string());
+        // Lecture ligne à ligne : on ne garde en mémoire que les codes utiles
+        let mut found: HashMap<String, String> = HashMap::new();
+        for line in BufReader::new(f).lines().map_while(Result::ok) {
+            if let Some((code, title)) = line.split_once(" = ")
+                && wanted.contains(code)
+            {
+                found.insert(code.to_string(), title.trim().to_string());
+            }
+        }
+        let mut games = state.games.lock().unwrap();
+        for g in games.iter_mut().filter(|g| g.console == console && g.db_title.is_none()) {
+            if let Some(t) = found.get(&g.code) {
+                g.db_title = Some(t.clone());
+                changed = true;
+            }
         }
     }
-    if found.is_empty() {
-        return false;
+    if changed {
+        let mut games = state.games.lock().unwrap();
+        games.sort_by_key(|g| g.display_title().to_lowercase());
+        let _ = storage::save(app, GAMES_FILE, &*games);
     }
-
-    let mut games = state.games.lock().unwrap();
-    for g in games.iter_mut() {
-        if g.db_title.is_none() && let Some(t) = found.get(&g.code) {
-            g.db_title = Some(t.clone());
-        }
-    }
-    games.sort_by_key(|g| g.display_title().to_lowercase());
-    let _ = storage::save(app, GAMES_FILE, &*games);
-    true
+    changed
 }

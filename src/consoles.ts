@@ -1,12 +1,12 @@
-// Consoles affichées dans le menu d'accueil. Seules celles qui ont un connecteur sont jouables.
+// Consoles affichées dans le menu d'accueil. Seules celles qui ont un connecteur (côté Rust) sont jouables.
 // Les dessins sont des tracés simples, faits pour VemuZ (aucun logo ni image officielle).
 
 export type ConsoleInfo = {
   id: string;
   name: string;
   year: number;
-  /** Émulateur utilisé, absent si la console n'est pas encore prise en charge */
-  emulator?: string;
+  /** Extensions des jeux de cette console (sans les archives .zip et .7z) */
+  files?: string[];
   /** Tracés SVG dans un cadre 64 x 48 */
   draw: string;
 };
@@ -52,7 +52,7 @@ export const CONSOLES: ConsoleInfo[] = [
     id: "ds",
     name: "Nintendo DS",
     year: 2005,
-    emulator: "melonDS",
+    files: ["nds"],
     draw: `<rect x="14" y="3" width="36" height="20" rx="2.5"/><rect x="21" y="6" width="22" height="14" rx="1"/><rect x="12" y="25" width="40" height="20" rx="2.5"/><rect x="23" y="28" width="18" height="13" rx="1"/><path d="M16 33v5M13.5 35.5h5"/><circle cx="47" cy="33" r="1.4"/><circle cx="47" cy="38" r="1.4"/>`,
   },
   {
@@ -65,6 +65,7 @@ export const CONSOLES: ConsoleInfo[] = [
     id: "3ds",
     name: "Nintendo 3DS",
     year: 2011,
+    files: ["3ds", "cci", "cxi", "cia"],
     draw: `<rect x="10" y="3" width="44" height="20" rx="2.5"/><rect x="17" y="6" width="30" height="14" rx="1"/><rect x="12" y="25" width="40" height="20" rx="2.5"/><rect x="23" y="28" width="18" height="13" rx="1"/><circle cx="16.5" cy="31" r="2.5"/><path d="M16.5 37v4M14.5 39h4"/><circle cx="47" cy="33" r="1.4"/><circle cx="47" cy="38" r="1.4"/>`,
   },
 ];

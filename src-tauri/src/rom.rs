@@ -1,4 +1,4 @@
-use crate::archive;
+use crate::{archive, rom3ds};
 use serde::{Deserialize, Serialize};
 use std::fs::File;
 use std::io::Read;
@@ -27,6 +27,19 @@ pub struct Game {
     /// Franchise choisie par l'utilisateur ; sinon déduite du titre dans l'interface
     #[serde(default)]
     pub franchise: Option<String>,
+    /// Console du jeu (identifiant de consoles.ts). Absent dans les listes d'avant la V1.2 : DS.
+    #[serde(default = "default_console")]
+    pub console: String,
+    /// Jeu chiffré (3DS) : certains émulateurs ne peuvent pas l'ouvrir
+    #[serde(default)]
+    pub encrypted: bool,
+    /// Identifiant 3DS sur 16 chiffres hexadécimaux (repère le dossier de sauvegarde)
+    #[serde(default)]
+    pub title_id: Option<String>,
+}
+
+fn default_console() -> String {
+    "ds".into()
 }
 
 impl Game {
@@ -45,6 +58,9 @@ impl Game {
 /// Retourne None si le fichier est illisible ou si l'archive ne contient aucune ROM.
 /// Le nom du fichier sert de secours pour le titre.
 pub fn read_game(path: &Path) -> Option<Game> {
+    if rom3ds::is_3ds(path) {
+        return read_3ds(path);
+    }
     let header = if archive::is_archive(path) {
         if archive::nds_count(path) == 0 {
             return None;
@@ -80,6 +96,29 @@ pub fn read_game(path: &Path) -> Option<Game> {
         play_time: 0,
         favorite: false,
         franchise: None,
+        console: "ds".into(),
+        encrypted: false,
+        title_id: None,
+    })
+}
+
+/// Jeu 3DS : le titre de l'icône du jeu sert de titre complet (prioritaire sur GameTDB, souvent en français),
+/// le nom du fichier de titre de secours.
+fn read_3ds(path: &Path) -> Option<Game> {
+    let info = rom3ds::read(path)?;
+    Some(Game {
+        path: path.to_string_lossy().into_owned(),
+        title: path.file_stem()?.to_string_lossy().into_owned(),
+        code: info.code,
+        db_title: info.title,
+        custom_title: None,
+        last_played: None,
+        play_time: 0,
+        favorite: false,
+        franchise: None,
+        console: "3ds".into(),
+        encrypted: info.encrypted,
+        title_id: info.title_id,
     })
 }
 
@@ -103,6 +142,7 @@ mod tests {
         let mut g: Game = serde_json::from_str(old).unwrap();
         assert_eq!((g.play_time, g.favorite, g.last_played), (0, false, Some(12)));
         assert_eq!(g.franchise, None);
+        assert_eq!(g.console, "ds", "ancienne liste : jeux DS");
         g.add_play_time(90);
         g.add_play_time(30);
         assert_eq!(g.play_time, 120);
@@ -116,7 +156,7 @@ pub fn is_nds(path: &Path) -> bool {
     path.extension().is_some_and(|e| e.eq_ignore_ascii_case("nds"))
 }
 
-/// Fichier que VemuZ sait ajouter : ROM .nds ou archive .zip / .7z.
+/// Fichier que VemuZ sait ajouter : ROM .nds, archive .zip / .7z (DS), jeu 3DS.
 pub fn is_supported(path: &Path) -> bool {
-    is_nds(path) || archive::is_archive(path)
+    is_nds(path) || archive::is_archive(path) || rom3ds::is_3ds(path)
 }

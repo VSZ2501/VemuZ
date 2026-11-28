@@ -9,7 +9,7 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager};
 
-const BASE_URL: &str = "https://art.gametdb.com/ds/cover";
+const BASE_URL: &str = "https://art.gametdb.com";
 // Une jaquette introuvable n'est pas redemandée avant ce délai
 const RETRY_AFTER: Duration = Duration::from_secs(7 * 24 * 3600);
 
@@ -37,21 +37,39 @@ pub fn dir(app: &AppHandle) -> Result<PathBuf, String> {
     Ok(d)
 }
 
-/// Jaquettes déjà en cache : code du jeu vers chemin du fichier.
+/// Clé d'une jaquette : le code pour la DS (cache d'avant la V1.2), « console/code » pour les autres
+/// (deux consoles peuvent avoir le même code à 4 caractères).
+pub fn key(console: &str, code: &str) -> String {
+    if console == "ds" { code.to_string() } else { format!("{console}/{code}") }
+}
+
+/// Dossier des jaquettes de cette console chez GameTDB, None si GameTDB ne la couvre pas.
+fn tdb_console(console: &str) -> Option<&'static str> {
+    match console {
+        "ds" => Some("ds"),
+        "3ds" => Some("3ds"),
+        _ => None,
+    }
+}
+
+/// Jaquettes déjà en cache : clé (voir `key`) vers chemin du fichier.
 pub fn list(app: &AppHandle) -> HashMap<String, String> {
     let Ok(d) = dir(app) else { return HashMap::new() };
-    let Ok(entries) = fs::read_dir(d) else { return HashMap::new() };
-    entries
-        .flatten()
-        .filter_map(|e| {
-            let p = e.path();
-            if p.extension()? != "jpg" {
-                return None;
-            }
-            let code = p.file_stem()?.to_str()?.to_string();
-            Some((code, p.to_string_lossy().into_owned()))
-        })
-        .collect()
+    let mut out = HashMap::new();
+    collect(&d, "", &mut out);
+    out
+}
+
+fn collect(dir: &Path, prefix: &str, out: &mut HashMap<String, String>) {
+    let Ok(entries) = fs::read_dir(dir) else { return };
+    for p in entries.flatten().map(|e| e.path()) {
+        let Some(name) = p.file_stem().and_then(|s| s.to_str()) else { continue };
+        if p.is_dir() && prefix.is_empty() {
+            collect(&p, &format!("{name}/"), out);
+        } else if p.extension().is_some_and(|e| e == "jpg") {
+            out.insert(format!("{prefix}{name}"), p.to_string_lossy().into_owned());
+        }
+    }
 }
 
 /// Régions à essayer selon la 4e lettre du code, avec EN en repli.
@@ -103,10 +121,14 @@ pub fn fetch(url: &str, dest: &Path, valid: fn(&Path) -> bool) -> Fetch {
     result
 }
 
-fn download(dir: &Path, code: &str) -> Fetch {
-    let dest = dir.join(format!("{code}.jpg"));
+fn download(dir: &Path, console: &str, code: &str) -> Fetch {
+    let Some(tdb) = tdb_console(console) else { return Fetch::NotFound };
+    let dest = dir.join(format!("{}.jpg", key(console, code)));
+    if let Some(parent) = dest.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
     for region in regions(code) {
-        match fetch(&format!("{BASE_URL}/{region}/{code}.jpg"), &dest, is_jpeg) {
+        match fetch(&format!("{BASE_URL}/{tdb}/cover/{region}/{code}.jpg"), &dest, is_jpeg) {
             Fetch::NotFound => continue,
             other => return other,
         }
@@ -122,16 +144,18 @@ fn marker_fresh(path: &Path) -> bool {
         .is_some_and(|age| age < RETRY_AFTER)
 }
 
-/// Prochain code de jeu sans jaquette ni marqueur d'absence récent.
-fn next_pending(app: &AppHandle, dir: &Path) -> Option<String> {
+/// Prochain jeu (console, code) sans jaquette ni marqueur d'absence récent.
+fn next_pending(app: &AppHandle, dir: &Path) -> Option<(String, String)> {
     let state = app.state::<AppState>();
     let games = state.games.lock().unwrap();
     games
         .iter()
-        .map(|g| g.code.as_str())
-        .filter(|c| !c.is_empty())
-        .find(|c| !dir.join(format!("{c}.jpg")).exists() && !marker_fresh(&dir.join(format!("{c}.none"))))
-        .map(str::to_string)
+        .filter(|g| !g.code.is_empty() && tdb_console(&g.console).is_some())
+        .find(|g| {
+            let k = key(&g.console, &g.code);
+            !dir.join(format!("{k}.jpg")).exists() && !marker_fresh(&dir.join(format!("{k}.none")))
+        })
+        .map(|g| (g.console.clone(), g.code.clone()))
 }
 
 /// Lance le téléchargement en arrière-plan (un seul worker à la fois, un jeu à la fois).
@@ -162,14 +186,18 @@ fn run(app: &AppHandle) {
         let _ = app.emit("games-updated", ());
     }
     while !app.state::<AppState>().running.load(Ordering::SeqCst) {
-        let Some(code) = next_pending(app, &dir) else { break };
-        match download(&dir, &code) {
+        let Some((console, code)) = next_pending(app, &dir) else { break };
+        let k = key(&console, &code);
+        match download(&dir, &console, &code) {
             Fetch::Done => {
-                let path = dir.join(format!("{code}.jpg")).to_string_lossy().into_owned();
-                let _ = app.emit("cover-ready", CoverReady { code, path });
+                let path = dir.join(format!("{k}.jpg")).to_string_lossy().into_owned();
+                let _ = app.emit("cover-ready", CoverReady { code: k, path });
             }
             Fetch::NotFound => {
-                let _ = fs::write(dir.join(format!("{code}.none")), b"");
+                if let Some(parent) = dir.join(&k).parent() {
+                    let _ = fs::create_dir_all(parent);
+                }
+                let _ = fs::write(dir.join(format!("{k}.none")), b"");
             }
             Fetch::Network => break,
             Fetch::NoCurl => {
