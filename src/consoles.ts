@@ -9,6 +9,12 @@ export type ConsoleInfo = {
   files?: string[];
   /** Tracés SVG dans un cadre 64 x 48 */
   draw: string;
+  /** Écrans, mêmes coordonnées que le dessin : ils s'allument au lancement d'un jeu */
+  screens?: string;
+  /** Hauteur (dans le cadre 64 x 48) du bord où s'insère la cartouche */
+  slot?: number;
+  /** Écran principal [x, y, largeur, hauteur] : la jaquette du jeu s'y affiche au démarrage */
+  screen?: [number, number, number, number];
 };
 
 export const CONSOLES: ConsoleInfo[] = [
@@ -53,6 +59,9 @@ export const CONSOLES: ConsoleInfo[] = [
     name: "Nintendo DS",
     year: 2005,
     files: ["nds"],
+    screens: `<rect x="21" y="6" width="22" height="14" rx="1"/><rect x="23" y="28" width="18" height="13" rx="1"/>`,
+    slot: 3,
+    screen: [21, 6, 22, 14],
     draw: `<rect x="14" y="3" width="36" height="20" rx="2.5"/><rect x="21" y="6" width="22" height="14" rx="1"/><rect x="12" y="25" width="40" height="20" rx="2.5"/><rect x="23" y="28" width="18" height="13" rx="1"/><path d="M16 33v5M13.5 35.5h5"/><circle cx="47" cy="33" r="1.4"/><circle cx="47" cy="38" r="1.4"/>`,
   },
   {
@@ -66,6 +75,9 @@ export const CONSOLES: ConsoleInfo[] = [
     name: "Nintendo 3DS",
     year: 2011,
     files: ["3ds", "cci", "cxi", "cia"],
+    screens: `<rect x="17" y="6" width="30" height="14" rx="1"/><rect x="23" y="28" width="18" height="13" rx="1"/>`,
+    slot: 3,
+    screen: [17, 6, 30, 14],
     draw: `<rect x="10" y="3" width="44" height="20" rx="2.5"/><rect x="17" y="6" width="30" height="14" rx="1"/><rect x="12" y="25" width="40" height="20" rx="2.5"/><rect x="23" y="28" width="18" height="13" rx="1"/><circle cx="16.5" cy="31" r="2.5"/><path d="M16.5 37v4M14.5 39h4"/><circle cx="47" cy="33" r="1.4"/><circle cx="47" cy="38" r="1.4"/>`,
   },
 ];

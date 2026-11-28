@@ -53,6 +53,9 @@ struct Settings {
     /// Taille des jaquettes : "s", "m" ou "l" (vide : moyenne)
     #[serde(default)]
     cover_size: String,
+    /// Présentation des jeux : "cart" (cartouches en volume) ou "cover" (jaquettes) ; vide : cartouches
+    #[serde(default)]
+    cover_style: String,
     /// Thème : "dark", "light" ou "system" (vide : sombre)
     #[serde(default)]
     theme: String,
@@ -308,6 +311,18 @@ fn set_cover_size(app: AppHandle, state: State<AppState>, size: String) -> Resul
     }
     let mut settings = state.settings.lock().unwrap();
     settings.cover_size = size;
+    storage::save(&app, SETTINGS_FILE, &*settings)?;
+    Ok(settings.clone())
+}
+
+/// Mémorise la présentation des jeux de la bibliothèque (cartouches ou jaquettes).
+#[tauri::command]
+fn set_cover_style(app: AppHandle, state: State<AppState>, style: String) -> Result<Settings, String> {
+    if !matches!(style.as_str(), "cart" | "cover") {
+        return Err("Présentation inconnue.".into());
+    }
+    let mut settings = state.settings.lock().unwrap();
+    settings.cover_style = style;
     storage::save(&app, SETTINGS_FILE, &*settings)?;
     Ok(settings.clone())
 }
@@ -776,6 +791,7 @@ pub fn run() {
             set_bindings,
             detect_emulators,
             set_cover_size,
+            set_cover_style,
             set_theme,
             set_pad_directions,
             sleep_window,

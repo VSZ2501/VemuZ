@@ -2,6 +2,7 @@
   import { convertFileSrc, invoke } from "@tauri-apps/api/core";
   import { listen } from "@tauri-apps/api/event";
   import { getCurrentWebview } from "@tauri-apps/api/webview";
+  import { getCurrentWindow } from "@tauri-apps/api/window";
   import { open, save } from "@tauri-apps/plugin-dialog";
   import { onMount, tick } from "svelte";
   import { KEY_ROWS } from "./keys";
@@ -31,6 +32,7 @@
   type LaunchOptions = { fullscreen: boolean };
   type Settings = {
     cover_size?: string;
+    cover_style?: string;
     theme?: string;
     pad_directions?: string;
     keep_window?: boolean;
@@ -89,6 +91,18 @@
   // Consoles qui ont au moins un émulateur pris en charge
   let playable = $derived(CONSOLES.filter((c) => emus.some((e) => e.console === c.id)));
   let emuReady = $derived(!!curEmu?.ok);
+  // Jeux présentés en cartouches en volume (par défaut) ou en jaquettes
+  let cartMode = $derived(settings.cover_style !== "cover");
+
+  async function setCoverStyle(style: "cart" | "cover") {
+    settings.cover_style = style;
+    try {
+      await invoke("set_cover_style", { style });
+    } catch (e) {
+      message = errText(e);
+    }
+  }
+
   // Extensions acceptées à l'ajout : jeux des consoles jouables, plus les archives
   let gameExtensions = $derived([...new Set(playable.flatMap((c) => c.files ?? [])), "zip", "7z"]);
   let message = $state("");
@@ -817,16 +831,70 @@
 
   // data-awake sur <html> : VemuZ est au premier plan. Sans lui, aucune animation en boucle ne tourne
   // (fenêtre réduite, autre application devant, jeu lancé).
+  // La page n'est pas toujours prévenue quand Windows réduit la fenêtre : la fenêtre native fait foi
+  // (focus et réduction), les événements de la page servent de complément.
+  // Après IDLE_AFTER sans souris, clavier ni manette, les boucles s'arrêtent aussi ; elles reprennent au moindre geste.
+  const IDLE_AFTER = 30_000;
+  let idle = false;
+  let idleTimer: ReturnType<typeof setTimeout> | undefined;
+  let refreshAwake = () => {};
+
+  /** Un geste de l'utilisateur : relance les animations et le compte à rebours d'inactivité. */
+  function poke() {
+    clearTimeout(idleTimer);
+    idleTimer = setTimeout(() => {
+      idle = true;
+      refreshAwake();
+    }, IDLE_AFTER);
+    if (idle) {
+      idle = false;
+      refreshAwake();
+    }
+  }
+
   onMount(() => {
-    const update = () => document.documentElement.toggleAttribute("data-awake", document.hasFocus() && !document.hidden);
+    let focused = document.hasFocus();
+    let minimized = false;
+    const update = () =>
+      document.documentElement.toggleAttribute("data-awake", focused && !minimized && !document.hidden && !idle);
+    refreshAwake = update;
+    const onPage = () => {
+      focused = document.hasFocus();
+      update();
+    };
     update();
-    window.addEventListener("focus", update);
-    window.addEventListener("blur", update);
+    poke();
+    window.addEventListener("focus", onPage);
+    window.addEventListener("blur", onPage);
     document.addEventListener("visibilitychange", update);
+    const gestures = ["mousemove", "mousedown", "keydown", "wheel", "touchstart"] as const;
+    gestures.forEach((g) => window.addEventListener(g, poke, { passive: true }));
+    const offs: (() => void)[] = [];
+    try {
+      const win = getCurrentWindow();
+      win.onFocusChanged(({ payload }) => {
+        focused = payload;
+        update();
+      }).then((f) => offs.push(f));
+      win.onResized(async ({ payload }) => {
+        // Réduite : Windows annonce une taille nulle
+        minimized = payload.width === 0 || (await win.isMinimized());
+        update();
+      }).then((f) => offs.push(f));
+      win.isMinimized().then((m) => {
+        minimized = m;
+        update();
+      });
+    } catch {
+      // Hors de Tauri (aperçu) : seulement les événements de la page
+    }
     return () => {
-      window.removeEventListener("focus", update);
-      window.removeEventListener("blur", update);
+      window.removeEventListener("focus", onPage);
+      window.removeEventListener("blur", onPage);
       document.removeEventListener("visibilitychange", update);
+      gestures.forEach((g) => window.removeEventListener(g, poke));
+      clearTimeout(idleTimer);
+      offs.forEach((f) => f());
     };
   });
 
@@ -834,6 +902,43 @@
 
   let selectedId = $state("ds");
   let selected = $derived(CONSOLES.find((c) => c.id === selectedId) ?? CONSOLES[0]);
+  let selIndex = $derived(Math.max(0, CONSOLES.findIndex((c) => c.id === selectedId)));
+  // Parallaxe du présentoir : -1 (souris à gauche) à 1 (à droite)
+  let px = $state(0);
+
+  /** Sélectionne la console d'indice i (bornée) ; `focus` : lui donne aussi le focus (clavier). */
+  function selectAt(i: number, focus = false) {
+    const c = CONSOLES[Math.min(Math.max(i, 0), CONSOLES.length - 1)];
+    selectedId = c.id;
+    if (focus) tick().then(() => document.querySelector<HTMLElement>(`.tile[data-id="${c.id}"]`)?.focus({ preventScroll: true }));
+  }
+
+  function parallax(e: MouseEvent) {
+    const r = (e.currentTarget as HTMLElement).getBoundingClientRect();
+    px = Math.round((((e.clientX - r.left) / r.width) * 2 - 1) * 100) / 100;
+  }
+
+  function onShelfKey(e: KeyboardEvent) {
+    if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
+    e.preventDefault();
+    selectAt(selIndex + (e.key === "ArrowRight" ? 1 : -1), true);
+  }
+
+  // Molette : une console à la fois, sans s'emballer sur un pavé tactile
+  function shelfWheel(el: HTMLElement) {
+    let last = 0;
+    const onWheel = (e: WheelEvent) => {
+      const d = Math.abs(e.deltaX) > Math.abs(e.deltaY) ? e.deltaX : e.deltaY;
+      if (Math.abs(d) < 4) return;
+      e.preventDefault();
+      const now = performance.now();
+      if (now - last < 220) return;
+      last = now;
+      selectAt(selIndex + Math.sign(d));
+    };
+    el.addEventListener("wheel", onWheel, { passive: false });
+    return { destroy: () => el.removeEventListener("wheel", onWheel) };
+  }
 
   // Émulateur utilisé pour une console : celui choisi, sinon le premier (conseillé)
   const consoleEmu = (id: string) => emus.find((e) => e.console === id && e.selected) ?? emus.find((e) => e.console === id);
@@ -972,6 +1077,7 @@
   }
 
   function onPad(a: PadAction) {
+    poke();
     if (padCapturing) return;
     padMode = true;
     const cur = document.activeElement as HTMLElement | null;
@@ -1034,6 +1140,23 @@
     src?: string;
     letter: string;
     title: string;
+    console: string;
+    /** Mode cartouches : console dessinée au centre et trajet de la cartouche jusqu'à sa fente */
+    insert?: {
+      info: (typeof CONSOLES)[number];
+      // Console : position et taille du dessin (cadre 64 x 48)
+      sx: number;
+      sy: number;
+      sw: number;
+      sh: number;
+      // Fente sur le bord supérieur
+      slotX: number;
+      slotY: number;
+      slotW: number;
+      // Cartouche : agrandissement et descente dans la fente
+      s: number;
+      d: number;
+    };
   } | null = $state(null);
 
   // Lancement en environ 2,5 s : la jaquette vole au centre, melonDS démarre en fond vers 1 s,
@@ -1046,23 +1169,54 @@
     message = "";
     const card = [...document.querySelectorAll<HTMLElement>(".card")].find((c) => c.dataset.path === g.path);
     const r = sheet ? undefined : card?.querySelector(".box")?.getBoundingClientRect();
-    // Sans jaquette visible (fiche, bandeau) : la copie apparaît directement au centre
-    const w = r?.width ?? 140;
-    const h = r?.height ?? 126;
-    const x = r?.left ?? innerWidth / 2 - w / 2;
-    const y = r?.top ?? innerHeight / 2 - h / 2;
-    ghost = {
-      x,
-      y,
-      w,
-      h,
-      tx: innerWidth / 2 - (x + w / 2),
-      ty: innerHeight / 2 - (y + h / 2),
-      from: r ? 1 : 0.6,
-      src: covers[coverKey(g)],
-      letter: label(g).trim().charAt(0).toUpperCase(),
-      title: label(g),
-    };
+    const info = CONSOLES.find((c) => c.id === gameConsole(g));
+    const base = { src: covers[coverKey(g)], letter: label(g).trim().charAt(0).toUpperCase(), title: label(g), console: gameConsole(g) };
+    if (cartMode && info?.slot !== undefined) {
+      // Console dessinée au centre, un peu basse pour laisser la place à la cartouche au-dessus
+      const sw = Math.min(340, innerWidth * 0.42, innerHeight * 0.5);
+      const sh = (sw * 48) / 64;
+      const sx = innerWidth / 2 - sw / 2;
+      const sy = innerHeight / 2 - sh / 2 + sh * 0.18;
+      const slotY = sy + (info.slot / 48) * sh;
+      // Cartouche à l'arrivée : un bon tiers de la console, juste au-dessus de la fente
+      const cw = sw * 0.34;
+      const ch = cw / 1.06;
+      const tx = innerWidth / 2 - cw / 2;
+      const ty = slotY - ch - 16;
+      // Sans cartouche visible (fiche, bandeau) : elle apparaît directement au-dessus de la fente
+      const w = r?.width ?? cw;
+      const h = r?.height ?? ch;
+      const x = r?.left ?? tx;
+      const y = r?.top ?? ty;
+      ghost = {
+        ...base,
+        x,
+        y,
+        w,
+        h,
+        tx: tx - x,
+        ty: ty - y,
+        from: r ? 1 : 0.6,
+        // Descente : la cartouche passe derrière le corps de la console, seul son haut dépasse
+        insert: { info, sx, sy, sw, sh, slotX: innerWidth / 2 - (cw + 10) / 2, slotY, slotW: cw + 10, s: cw / w, d: ch * 0.82 },
+      };
+    } else {
+      // Sans jaquette visible (fiche, bandeau) : la copie apparaît directement au centre
+      const w = r?.width ?? 140;
+      const h = r?.height ?? 126;
+      const x = r?.left ?? innerWidth / 2 - w / 2;
+      const y = r?.top ?? innerHeight / 2 - h / 2;
+      ghost = {
+        ...base,
+        x,
+        y,
+        w,
+        h,
+        tx: innerWidth / 2 - (x + w / 2),
+        ty: innerHeight / 2 - (y + h / 2),
+        from: r ? 1 : 0.6,
+      };
+    }
     launching = g.path;
     const start = performance.now();
     await pause(SPAWN_AT);
@@ -1102,8 +1256,34 @@
   </label>
 {/snippet}
 
+<!-- Coque d'une cartouche en volume (grille, lancement, fiche) : tranches, ergot 3DS, face avec stries,
+     étiquette (la jaquette, sinon l'initiale) et reflet -->
+{#snippet shell(cons: string, src: string | undefined, letter: string, alt = "")}
+  <span class="shell">
+    <span class="side side-top" aria-hidden="true"></span>
+    <span class="side side-bottom" aria-hidden="true"></span>
+    <span class="side side-left" aria-hidden="true"></span>
+    <span class="side side-right" aria-hidden="true"></span>
+    {#if cons === "3ds"}<span class="notch" aria-hidden="true"></span>{/if}
+    <span class="face">
+      <span class="grip" aria-hidden="true"></span>
+      <span class="label">
+        {#if src}<img {src} {alt} loading="lazy" decoding="async" />{:else}<span class="ph" aria-hidden="true">{letter}</span>{/if}
+      </span>
+      <span class="sheen" aria-hidden="true"></span>
+    </span>
+  </span>
+{/snippet}
+
 {#snippet card(g: Game, i: number)}
-  <li class="card" class:launched={launching === g.path && !!ghost} data-path={g.path} style:--i={Math.min(i, 18)}>
+  <li
+    class="card"
+    class:cart={cartMode}
+    class:launched={launching === g.path && !!ghost}
+    data-path={g.path}
+    data-console={gameConsole(g)}
+    style:--i={Math.min(i, 18)}
+  >
     <button
       class="box"
       onclick={() => launch(g)}
@@ -1112,7 +1292,11 @@
       disabled={!emuReady}
       title="{g.code}&#10;{g.path}"
     >
-      {#if covers[coverKey(g)]}
+      {#if cartMode}
+        <!-- Cartouche en volume : ombre au sol, tranches, face avec stries et étiquette (la jaquette) -->
+        <span class="floor" aria-hidden="true"></span>
+        {@render shell(gameConsole(g), covers[coverKey(g)], label(g).trim().charAt(0).toUpperCase(), label(g))}
+      {:else if covers[coverKey(g)]}
         <img src={covers[coverKey(g)]} alt={label(g)} loading="lazy" decoding="async" />
       {:else}
         <span class="ph" aria-hidden="true">{label(g).trim().charAt(0).toUpperCase()}</span>
@@ -1206,30 +1390,46 @@
           {/if}
         </p>
       </div>
-      <ul class="shelf">
-        {#each CONSOLES as c, i (c.id)}
-          <li style:--i={i}>
-            <button
-              class="tile"
-              class:on={c.id === selectedId}
-              class:soon={consoleState(c.id) === "soon"}
-              onmouseenter={() => (selectedId = c.id)}
-              onfocus={() => (selectedId = c.id)}
-              onclick={() => openConsole(c.id)}
-            >
-              <svg class="tile-art" viewBox="0 0 64 48" aria-hidden="true">{@html c.draw}</svg>
-              <span class="tile-name">{c.name}</span>
-              {#if consoleState(c.id) === "ready"}
-                <span class="tile-state">{countOf(c.id)} {countOf(c.id) > 1 ? "jeux" : "jeu"}</span>
-              {:else if consoleState(c.id) === "soon"}
-                <span class="tile-state">Bientôt</span>
-              {:else}
-                <span class="tile-state todo">{consoleState(c.id) === "lost" ? "Émulateur introuvable" : "À configurer"}</span>
-              {/if}
-            </button>
-          </li>
-        {/each}
-      </ul>
+      <!-- Présentoir : les consoles sur un arc, la sélectionnée au centre et au premier plan -->
+      <div
+        class="stage"
+        role="presentation"
+        use:shelfWheel
+        onmousemove={parallax}
+        onmouseleave={() => (px = 0)}
+        onkeydown={onShelfKey}
+        style:--px={px}
+      >
+        <span class="pool" aria-hidden="true"></span>
+        <ul class="shelf">
+          {#each CONSOLES as c, i (c.id)}
+            {@const o = i - selIndex}
+            <li style:--i={i} style:--o={o} style:--ao={Math.abs(o)} class:far={Math.abs(o) > 3}>
+              <button
+                class="tile"
+                data-id={c.id}
+                class:on={c.id === selectedId}
+                class:soon={consoleState(c.id) === "soon"}
+                onfocus={() => (selectedId = c.id)}
+                onclick={() => (c.id === selectedId ? openConsole(c.id) : (selectedId = c.id))}
+              >
+                <svg class="tile-art" viewBox="0 0 64 48" aria-hidden="true">{@html c.draw}</svg>
+                <span class="tile-name">{c.name}</span>
+                {#if consoleState(c.id) === "ready"}
+                  <span class="tile-state">{countOf(c.id)} {countOf(c.id) > 1 ? "jeux" : "jeu"}</span>
+                {:else if consoleState(c.id) === "soon"}
+                  <span class="tile-state">Bientôt</span>
+                {:else}
+                  <span class="tile-state todo">{consoleState(c.id) === "lost" ? "Émulateur introuvable" : "À configurer"}</span>
+                {/if}
+              </button>
+            </li>
+          {/each}
+        </ul>
+      </div>
+      <div class="dots" aria-hidden="true">
+        {#each CONSOLES as c, i (c.id)}<span class:on={i === selIndex}></span>{/each}
+      </div>
     </div>
   {:else if view === "library"}
     <div class="lib-head">
@@ -1424,6 +1624,13 @@
               <button class:on={theme === "dark"} aria-pressed={theme === "dark"} onclick={() => setTheme("dark")}>Sombre</button>
               <button class:on={theme === "light"} aria-pressed={theme === "light"} onclick={() => setTheme("light")}>Clair</button>
               <button class:on={theme === "system"} aria-pressed={theme === "system"} onclick={() => setTheme("system")}>Comme Windows</button>
+            </div>
+          </div>
+          <div class="row">
+            <span class="lbl">Présentation des jeux<small>Cartouches en volume, ou jaquettes à plat.</small></span>
+            <div class="seg" role="group" aria-label="Présentation des jeux">
+              <button class:on={cartMode} aria-pressed={cartMode} onclick={() => setCoverStyle("cart")}>Cartouches</button>
+              <button class:on={!cartMode} aria-pressed={!cartMode} onclick={() => setCoverStyle("cover")}>Jaquettes</button>
             </div>
           </div>
         </div>
@@ -1709,13 +1916,20 @@
   <div class="sheet-back" role="presentation" onclick={closeSheet} transition:fadeIn></div>
   <div class="sheet" role="dialog" aria-modal="true" aria-label={label(sheet)} tabindex="-1" transition:slide={{ x: 440, duration: 360 }}>
     <div class="sheet-head">
-      <div class="sheet-cover">
-        {#if covers[coverKey(sheet)]}
-          <img src={covers[coverKey(sheet)]} alt="" />
-        {:else}
-          <span>{label(sheet).trim().charAt(0).toUpperCase()}</span>
-        {/if}
-      </div>
+      {#if cartMode}
+        <!-- La cartouche du jeu, qui se balance lentement -->
+        <div class="sheet-cart" data-console={gameConsole(sheet)}>
+          {@render shell(gameConsole(sheet), covers[coverKey(sheet)], label(sheet).trim().charAt(0).toUpperCase())}
+        </div>
+      {:else}
+        <div class="sheet-cover">
+          {#if covers[coverKey(sheet)]}
+            <img src={covers[coverKey(sheet)]} alt="" />
+          {:else}
+            <span>{label(sheet).trim().charAt(0).toUpperCase()}</span>
+          {/if}
+        </div>
+      {/if}
       <div class="sheet-id">
         <h2>{label(sheet)}</h2>
         <p class="hint">{sheet.code || "Code inconnu"}</p>
@@ -1853,7 +2067,46 @@
 {#if launching}
   <div class="launch-veil" aria-hidden="true" in:fadeIn={{ duration: 500 }}></div>
 {/if}
-{#if ghost}
+{#if ghost?.insert}
+  {@const ins = ghost.insert}
+  <!-- Insertion : la cartouche vole au-dessus de la console, s'enfonce derrière son corps, les écrans s'allument -->
+  <div
+    class="cart-fly"
+    aria-hidden="true"
+    data-console={ghost.console}
+    style:left="{ghost.x}px"
+    style:top="{ghost.y}px"
+    style:width="{ghost.w}px"
+    style:--tx="{ghost.tx}px"
+    style:--ty="{ghost.ty}px"
+    style:--s={ins.s}
+    style:--d="{ins.d}px"
+    style:--from={ghost.from}
+  >
+    {@render shell(ghost.console, ghost.src, ghost.letter)}
+  </div>
+  <div class="console-stage" aria-hidden="true" style:left="{ins.sx}px" style:top="{ins.sy}px" style:width="{ins.sw}px" style:height="{ins.sh}px">
+    <svg class="console-body" viewBox="0 0 64 48">{@html ins.info.draw}</svg>
+    {#if ins.info.screens}<svg class="console-screens" viewBox="0 0 64 48">{@html ins.info.screens}</svg>{/if}
+    {#if ins.info.screen && ghost.src}
+      {@const [sx, sy, sw, sh] = ins.info.screen}
+      <img
+        class="console-boot"
+        src={ghost.src}
+        alt=""
+        style:left="{(sx / 64) * 100}%"
+        style:top="{(sy / 48) * 100}%"
+        style:width="{(sw / 64) * 100}%"
+        style:height="{(sh / 48) * 100}%"
+      />
+    {/if}
+  </div>
+  <span class="console-slot" aria-hidden="true" style:left="{ins.slotX}px" style:top="{ins.slotY}px" style:width="{ins.slotW}px"></span>
+  <div class="launch-caption late" aria-live="polite" style:top="{ins.sy + ins.sh + 28}px">
+    <span class="launch-title">{ghost.title}</span>
+    <span class="launch-bar"><span></span></span>
+  </div>
+{:else if ghost}
   <div
     class="ghost"
     aria-hidden="true"
@@ -2137,6 +2390,158 @@
     height: 100%;
     object-fit: cover;
   }
+
+  /* ---------- Lancement en mode cartouches ----------
+     0 à 0,7 s : la cartouche vole au-dessus de la fente en se redressant ; 0,9 à 1,5 s : elle s'enfonce
+     derrière le corps de la console ; vers 1,45 s : déclic, les écrans s'allument, puis le titre apparaît. */
+  .cart-fly {
+    position: fixed;
+    z-index: 21;
+    aspect-ratio: 1.06;
+    container-type: inline-size;
+    perspective: 900px;
+    transform-origin: 0 0;
+    pointer-events: none;
+    animation: cart-insert 1700ms both;
+  }
+  .cart-fly .shell {
+    animation: cart-turn 1700ms both;
+  }
+  .cart-fly .face {
+    box-shadow:
+      inset 0 0.8cqw 0 var(--cart-top),
+      inset 0 -1.2cqw 0 var(--cart-edge),
+      0 0 40px 8px var(--halo);
+  }
+  .cart-fly .sheen {
+    opacity: 1;
+  }
+  @keyframes cart-insert {
+    0% {
+      transform: translate(0, 0) scale(var(--from));
+      opacity: calc(var(--from) * 2.5 - 1.5);
+      animation-timing-function: cubic-bezier(0.2, 0.8, 0.2, 1);
+    }
+    40% {
+      transform: translate(var(--tx), var(--ty)) scale(var(--s));
+      opacity: 1;
+    }
+    /* Un temps d'arrêt au-dessus de la fente, puis la descente accélère comme une vraie insertion */
+    52% {
+      transform: translate(var(--tx), var(--ty)) scale(var(--s));
+      animation-timing-function: cubic-bezier(0.55, 0, 0.75, 0.2);
+    }
+    86%,
+    100% {
+      transform: translate(var(--tx), calc(var(--ty) + var(--d))) scale(var(--s));
+      opacity: 1;
+    }
+  }
+  /* En vol, la cartouche se soulève et pivote ; au-dessus de la fente, elle se présente bien droite */
+  @keyframes cart-turn {
+    0% {
+      transform: rotateX(8deg);
+    }
+    22% {
+      transform: translateZ(8cqw) rotateX(-16deg) rotateY(-20deg);
+    }
+    40%,
+    52% {
+      transform: rotateX(6deg);
+    }
+    86%,
+    100% {
+      transform: rotateX(0deg);
+    }
+  }
+  /* La console : corps plein (la cartouche passe derrière), traits du dessin des consoles */
+  .console-stage {
+    position: fixed;
+    z-index: 22;
+    pointer-events: none;
+    animation:
+      console-in 450ms 200ms var(--ease) both,
+      console-click 260ms 1430ms var(--ease);
+  }
+  .console-body,
+  .console-screens {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+  }
+  .console-body {
+    fill: var(--surface);
+    stroke: var(--text-soft);
+    stroke-width: 0.45;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+  }
+  /* Les écrans s'allument au déclic, avec une lueur d'accent */
+  .console-screens {
+    fill: var(--accent);
+    opacity: 0;
+    filter: drop-shadow(0 0 6px var(--accent));
+    animation: screens-on 600ms 1450ms var(--ease) both;
+  }
+  /* Le jeu « démarre » : sa jaquette apparaît sur l'écran principal, juste après l'allumage */
+  .console-boot {
+    position: absolute;
+    border-radius: 2%;
+    object-fit: cover;
+    opacity: 0;
+    animation: boot-in 500ms 1750ms var(--ease) both;
+  }
+  @keyframes boot-in {
+    from {
+      opacity: 0;
+      transform: scale(0.92);
+    }
+    to {
+      opacity: 1;
+      transform: scale(1);
+    }
+  }
+  .console-slot {
+    position: fixed;
+    z-index: 23;
+    height: 5px;
+    margin-top: -2.5px;
+    border-radius: 3px;
+    background: var(--bg);
+    box-shadow: 0 0 0 1.5px var(--text-soft);
+    pointer-events: none;
+    animation: console-in 450ms 200ms var(--ease) both;
+  }
+  .launch-caption.late {
+    animation-delay: 1450ms;
+  }
+  @keyframes console-in {
+    from {
+      opacity: 0;
+      transform: translateY(18px) scale(0.96);
+    }
+  }
+  /* Déclic : la console s'enfonce à peine quand la cartouche arrive au bout */
+  @keyframes console-click {
+    50% {
+      transform: translateY(3px) scale(0.99);
+    }
+  }
+  @keyframes screens-on {
+    0% {
+      opacity: 0;
+    }
+    35% {
+      opacity: 1;
+    }
+    55% {
+      opacity: 0.55;
+    }
+    100% {
+      opacity: 0.9;
+    }
+  }
   @keyframes fly-center {
     from {
       transform: scale(var(--from, 1));
@@ -2336,6 +2741,200 @@
     color: var(--line);
     background: var(--surface);
   }
+  /* ---------- Cartouches en volume ----------
+     Le bouton ne bouge pas (il garde la zone cliquable et le focus) ; la coque tourne dans sa perspective.
+     --t : épaisseur, en unités de la largeur de la cartouche (cqw). --x et --y suivent la souris (tilt). */
+  .card.cart {
+    --ratio: 1.06;
+  }
+  .card::after,
+  .card::before {
+    aspect-ratio: var(--ratio, 10 / 9);
+  }
+  .card.cart .box,
+  .card.cart .box:hover:not(:disabled),
+  .card.cart .box:focus-visible {
+    position: relative;
+    aspect-ratio: var(--ratio);
+    overflow: visible;
+    background: none;
+    border-radius: 0;
+    container-type: inline-size;
+    perspective: 900px;
+    transform: none;
+    box-shadow: none;
+  }
+  .shell {
+    --t: 8cqw;
+    position: absolute;
+    inset: 0;
+    transform-style: preserve-3d;
+    /* Au repos, légèrement penchée : on devine le dessus et l'épaisseur */
+    transform: rotateX(8deg);
+    transition: transform var(--slow) var(--ease);
+  }
+  .box:hover:not(:disabled) .shell,
+  .box:focus-visible .shell,
+  :global(html[data-pad]) .box:focus .shell {
+    transform: translateY(-7%) translateZ(6cqw) rotateX(calc(12deg + var(--y, 0) * -16deg))
+      rotateY(calc(var(--x, 0) * 24deg));
+  }
+  .face {
+    position: absolute;
+    inset: 0;
+    transform: translateZ(calc(var(--t) / 2));
+    border-radius: 6cqw 6cqw 4cqw 4cqw;
+    background: var(--cart-body);
+    /* Arête supérieure éclairée, bas dans l'ombre : le plastique a du relief */
+    box-shadow:
+      inset 0 0.8cqw 0 var(--cart-top),
+      inset 0 -1.2cqw 0 var(--cart-edge);
+    overflow: hidden;
+    transition: box-shadow var(--mid) var(--ease);
+  }
+  [data-console="3ds"] .face,
+  [data-console="3ds"] .notch {
+    background: var(--cart-body-3ds);
+  }
+  /* Anneau et lueur de sélection autour de la face */
+  .box:hover:not(:disabled) .face,
+  .box:focus-visible .face,
+  :global(html[data-pad]) .box:focus .face {
+    box-shadow:
+      inset 0 0.8cqw 0 var(--cart-top),
+      inset 0 -1.2cqw 0 var(--cart-edge),
+      var(--ring),
+      0 0 32px 6px var(--halo);
+  }
+  /* Stries de préhension en haut de la face */
+  .grip {
+    position: absolute;
+    left: 18%;
+    right: 18%;
+    top: 5.5%;
+    height: 9%;
+    border-radius: 1.5cqw;
+    background: repeating-linear-gradient(90deg, var(--cart-ridge) 0 1.6cqw, transparent 1.6cqw 3.4cqw);
+  }
+  /* L'étiquette : la jaquette, encastrée dans la face */
+  .label {
+    position: absolute;
+    left: 8%;
+    right: 8%;
+    top: 19%;
+    bottom: 7%;
+    border-radius: 2.5cqw;
+    overflow: hidden;
+    background: var(--surface);
+    box-shadow:
+      0 0 0 0.6cqw var(--cart-edge),
+      0 0.6cqw 0 0.6cqw var(--cart-top);
+  }
+  .label img {
+    display: block;
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+  }
+  .label .ph {
+    aspect-ratio: auto;
+    height: 100%;
+    font-size: 30cqw;
+  }
+  /* Reflet qui suit la souris : une tache de lumière et un léger vernis en diagonale */
+  .sheen {
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+    background:
+      radial-gradient(
+        circle at calc(50% + var(--x, 0) * 45%) calc(28% + var(--y, 0) * 45%),
+        var(--cart-gloss),
+        transparent 48%
+      ),
+      linear-gradient(120deg, transparent 30%, var(--cart-gloss) 42%, transparent 54%);
+    mix-blend-mode: soft-light;
+    opacity: 0.35;
+    transition: opacity var(--mid) var(--ease);
+  }
+  .box:hover:not(:disabled) .sheen,
+  .box:focus-visible .sheen,
+  :global(html[data-pad]) .box:focus .sheen {
+    opacity: 1;
+  }
+  /* Tranches : chaque face part du bord de la coque et recule de l'épaisseur */
+  .side {
+    position: absolute;
+    background: var(--cart-edge);
+  }
+  .side-top {
+    left: 3%;
+    right: 3%;
+    top: 0;
+    height: var(--t);
+    transform-origin: top;
+    transform: translateZ(calc(var(--t) / 2)) rotateX(-90deg);
+    background: var(--cart-top);
+  }
+  .side-bottom {
+    left: 3%;
+    right: 3%;
+    bottom: 0;
+    height: var(--t);
+    transform-origin: bottom;
+    transform: translateZ(calc(var(--t) / 2)) rotateX(90deg);
+  }
+  .side-left {
+    top: 4%;
+    bottom: 3%;
+    left: 0;
+    width: var(--t);
+    transform-origin: left;
+    transform: translateZ(calc(var(--t) / 2)) rotateY(90deg);
+  }
+  .side-right {
+    top: 4%;
+    bottom: 3%;
+    right: 0;
+    width: var(--t);
+    transform-origin: right;
+    transform: translateZ(calc(var(--t) / 2)) rotateY(-90deg);
+  }
+  /* 3DS : l'ergot sur le dessus, qui la distingue d'une cartouche DS */
+  .notch {
+    position: absolute;
+    right: 14%;
+    width: 15%;
+    top: -4%;
+    height: 6%;
+    border-radius: 1.2cqw 1.2cqw 0 0;
+    transform: translateZ(calc(var(--t) / 2));
+    box-shadow: inset 0 0.6cqw 0 var(--cart-top);
+  }
+  /* Ombre au sol : elle s'étale et pâlit quand la cartouche se soulève */
+  .floor {
+    position: absolute;
+    left: 8%;
+    right: 8%;
+    bottom: -9%;
+    height: 14%;
+    border-radius: 50%;
+    background: radial-gradient(closest-side, var(--shadow), transparent);
+    opacity: 0.9;
+    transition:
+      transform var(--slow) var(--ease),
+      opacity var(--slow) var(--ease);
+  }
+  .box:hover:not(:disabled) .floor,
+  .box:focus-visible .floor,
+  :global(html[data-pad]) .box:focus .floor {
+    transform: translateY(18%) scale(1.15, 1.3);
+    opacity: 0.5;
+  }
+  .card.cart .box:disabled .shell {
+    transform: rotateX(8deg);
+  }
+
   .title {
     font-size: var(--fs-1);
     font-weight: 500;
@@ -2635,36 +3234,104 @@
     font-size: var(--fs-3);
     max-width: 60ch;
   }
+  /* Présentoir : chaque console est placée selon son écart --o à la sélection (--ao : sa valeur absolue).
+     Elles s'écartent sur les côtés, reculent et pivotent vers le centre ; au-delà de 3, elles disparaissent. */
+  .stage {
+    --step: clamp(130px, 16vw, 210px);
+    position: relative;
+    height: 400px;
+    perspective: 1200px;
+    outline: none;
+  }
   .shelf {
+    position: absolute;
+    inset: 0;
     list-style: none;
     margin: 0;
     padding: 0;
-    display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
-    gap: 18px;
+    transform-style: preserve-3d;
+    /* L'arc suit légèrement la souris */
+    transform: rotateY(calc(var(--px, 0) * -5deg));
+    transition: transform 700ms var(--ease);
   }
   .shelf li {
-    animation: rise 460ms var(--ease) both;
-    animation-delay: calc(var(--i, 0) * 60ms);
+    position: absolute;
+    left: 50%;
+    top: 40px;
+    width: 210px;
+    margin-left: -105px;
+    transform-style: preserve-3d;
+    transform: translateX(calc(var(--o) * var(--step))) translateZ(calc(var(--ao) * -170px))
+      rotateY(calc(var(--o) * -24deg));
+    opacity: calc(1 - var(--ao) * 0.24);
+    z-index: calc(10 - var(--ao));
+    transition:
+      transform 620ms var(--ease),
+      opacity 620ms var(--ease);
+    /* Apparition à l'ouverture de la vue, sans figer la position (pas de remplissage après) */
+    animation: shelf-in 520ms var(--ease) backwards;
+    animation-delay: calc(var(--ao) * 70ms);
+  }
+  .shelf li.far {
+    opacity: 0;
+    visibility: hidden;
+    pointer-events: none;
+  }
+  @keyframes shelf-in {
+    from {
+      opacity: 0;
+    }
+  }
+  /* Halo au sol sous la console du centre */
+  .pool {
+    position: absolute;
+    left: 50%;
+    top: 300px;
+    width: 340px;
+    height: 70px;
+    margin-left: -170px;
+    border-radius: 50%;
+    background: radial-gradient(closest-side, var(--halo), transparent);
+    pointer-events: none;
+  }
+  .dots {
+    display: flex;
+    justify-content: center;
+    gap: 8px;
+    margin-top: -8px;
+  }
+  .dots span {
+    width: 6px;
+    height: 6px;
+    border-radius: 3px;
+    background: var(--line);
+    transition:
+      width var(--mid) var(--ease),
+      background var(--mid) var(--ease);
+  }
+  .dots span.on {
+    width: 22px;
+    background: var(--accent);
   }
   .tile {
     position: relative;
     width: 100%;
     display: flex;
     flex-direction: column;
-    align-items: flex-start;
+    align-items: center;
     gap: 4px;
-    padding: 18px 16px 16px;
+    padding: 26px 18px 20px;
     border-radius: var(--radius);
     background: var(--surface);
-    text-align: left;
+    text-align: center;
     box-shadow:
       0 0 0 8px transparent,
       0 0 0 12px transparent,
-      0 0 0 0 transparent;
+      0 0 0 0 transparent,
+      0 22px 40px -12px transparent;
     transition:
-      transform var(--mid) var(--ease),
-      box-shadow var(--mid) var(--ease),
+      transform var(--slow) var(--ease),
+      box-shadow var(--slow) var(--ease),
       opacity var(--mid) var(--ease);
   }
   .tile:hover:not(:disabled) {
@@ -2674,17 +3341,19 @@
   .tile.soon {
     opacity: 0.55;
   }
-  /* Console sélectionnée : elle grandit et prend le halo */
+  /* Console du centre : elle avance, prend l'anneau, la lueur et une ombre portée */
   .tile.on {
     opacity: 1;
-    transform: translateY(-4px) scale(1.05);
+    transform: translateZ(60px) scale(1.08);
     box-shadow:
       var(--ring),
-      0 0 32px 6px var(--halo);
+      0 0 40px 8px var(--halo),
+      0 0 0 0 transparent,
+      0 22px 40px -12px var(--shadow);
   }
   .tile-art {
     width: 100%;
-    height: 72px;
+    height: 130px;
     margin-bottom: 10px;
     fill: none;
     stroke: var(--text-soft);
@@ -2698,6 +3367,21 @@
   .tile.on .tile-art {
     stroke: var(--accent);
     transform: scale(1.08);
+  }
+  /* La console du centre flotte doucement, seulement quand VemuZ est au premier plan */
+  :global(html[data-awake]) .tile.on .tile-art {
+    animation: float 4.5s ease-in-out infinite;
+    /* Calque propre : la carte graphique déplace le dessin sans le redessiner */
+    will-change: transform;
+  }
+  @keyframes float {
+    0%,
+    100% {
+      transform: scale(1.08) translateY(0);
+    }
+    50% {
+      transform: scale(1.08) translateY(-6px);
+    }
   }
   .tile-name {
     font-weight: 600;
@@ -2943,6 +3627,35 @@
     gap: 16px;
     margin-bottom: 8px;
   }
+  /* Fiche : la cartouche du jeu se balance lentement, seulement au premier plan */
+  .sheet-cart {
+    position: relative;
+    flex: none;
+    width: 112px;
+    margin: 16px 6px 4px;
+    aspect-ratio: 1.06;
+    container-type: inline-size;
+    perspective: 700px;
+  }
+  .sheet-cart .shell {
+    transform: rotateX(10deg) rotateY(-18deg);
+  }
+  .sheet-cart .sheen {
+    opacity: 0.8;
+  }
+  :global(html[data-awake]) .sheet-cart .shell {
+    animation: sway 7s ease-in-out infinite;
+    will-change: transform;
+  }
+  @keyframes sway {
+    0%,
+    100% {
+      transform: rotateX(10deg) rotateY(-26deg);
+    }
+    50% {
+      transform: rotateX(4deg) rotateY(26deg);
+    }
+  }
   .sheet-cover {
     flex: none;
     width: 112px;
@@ -3057,6 +3770,11 @@
       var(--ring),
       0 0 28px 4px var(--halo),
       0 8px 20px var(--shadow);
+  }
+  /* Cartouche : l'anneau est sur la face, pas autour du bouton */
+  :global(html[data-pad]) .card.cart .box:focus {
+    transform: none;
+    box-shadow: none;
   }
   :global(html[data-pad]) {
     cursor: none;
