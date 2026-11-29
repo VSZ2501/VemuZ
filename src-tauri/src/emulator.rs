@@ -4,6 +4,7 @@ use crate::azahar::Azahar;
 use crate::desmume::DeSmuME;
 use crate::melonds::MelonDs;
 use crate::saves::SaveLayout;
+use crate::snes9x::Snes9x;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -125,7 +126,7 @@ pub trait Emulator: Sync {
 
 /// Tous les connecteurs. Pour chaque console, le premier listé est l'émulateur conseillé.
 pub fn all() -> &'static [&'static dyn Emulator] {
-    &[&MelonDs, &DeSmuME, &Azahar]
+    &[&MelonDs, &DeSmuME, &Azahar, &Snes9x]
 }
 
 pub fn by_id(id: &str) -> Option<&'static dyn Emulator> {
@@ -240,6 +241,7 @@ mod tests {
         assert_eq!(ids.len(), n, "identifiants uniques");
         assert_eq!(recommended("ds").map(|e| e.id()), Some("melonds"));
         assert_eq!(recommended("3ds").map(|e| e.id()), Some("azahar"));
+        assert_eq!(recommended("snes").map(|e| e.id()), Some("snes9x"));
         // Chaque réglage déclaré a une valeur lisible et des identifiants uniques
         for e in all() {
             let schema = e.settings_schema();

@@ -12,7 +12,7 @@
   import { applyTheme, type Theme } from "./theme";
   import { detectFranchise, OTHERS } from "./franchises";
   import { fadeIn, pause, slide, withViewTransition } from "./motion";
-  import { CONSOLES } from "./consoles";
+  import { CONSOLES, cartRatio } from "./consoles";
   import { PAD_TYPE_LABEL, padType, readPad, type Directions, type PadType } from "./padmap";
   import { nearest, startGamepad, type PadAction } from "./gamepad";
 
@@ -1180,7 +1180,7 @@
       const slotY = sy + (info.slot / 48) * sh;
       // Cartouche à l'arrivée : un bon tiers de la console, juste au-dessus de la fente
       const cw = sw * 0.34;
-      const ch = cw / 1.06;
+      const ch = cw / cartRatio(info.id);
       const tx = innerWidth / 2 - cw / 2;
       const ty = slotY - ch - 16;
       // Sans cartouche visible (fiche, bandeau) : elle apparaît directement au-dessus de la fente
@@ -1752,8 +1752,9 @@
                     clavier. Les boutons sont reconnus de la même façon sur toutes les manettes. Pour le pad circulaire,
                     pousse le stick voulu.
                   {:else if codec?.shared}
-                    DeSmuME ne garde qu'une commande par bouton : choisir un bouton de manette remplace la touche du
-                    clavier. Il lit la manette avec DirectInput : vérifie une fois avec « Tester dans DeSmuME ».
+                    {curEmu?.name} ne garde qu'une commande par bouton : choisir un bouton de manette remplace la touche du
+                    clavier. Les numéros de boutons varient selon la manette : vérifie une fois avec « Tester dans
+                    {curEmu?.name} ».
                   {:else}
                     melonDS utilise la première manette branchée. Les numéros de boutons suivent les pilotes habituels de
                     melonDS : vérifie une fois avec « Tester dans melonDS ».
@@ -2397,7 +2398,7 @@
   .cart-fly {
     position: fixed;
     z-index: 21;
-    aspect-ratio: 1.06;
+    aspect-ratio: var(--ratio, 1.06);
     container-type: inline-size;
     perspective: 900px;
     transform-origin: 0 0;
@@ -2746,6 +2747,36 @@
      --t : épaisseur, en unités de la largeur de la cartouche (cqw). --x et --y suivent la souris (tilt). */
   .card.cart {
     --ratio: 1.06;
+  }
+  /* Super Nintendo : cartouche plus large, haut arrondi, étiquette en haut, rainures de préhension en bas */
+  .card.cart[data-console="snes"],
+  .cart-fly[data-console="snes"],
+  .sheet-cart[data-console="snes"] {
+    --ratio: 1.25;
+  }
+  [data-console="snes"] .face {
+    background: var(--cart-body-snes);
+    border-radius: 11cqw 11cqw 3cqw 3cqw / 13cqw 13cqw 3cqw 3cqw;
+  }
+  [data-console="snes"] .label {
+    left: 13%;
+    right: 13%;
+    top: 9%;
+    bottom: 38%;
+    border-radius: 1.6cqw;
+  }
+  [data-console="snes"] .grip {
+    left: 18%;
+    right: 18%;
+    top: auto;
+    bottom: 8%;
+    height: 21%;
+    border-radius: 1cqw;
+    background: repeating-linear-gradient(0deg, var(--cart-ridge) 0 0.9cqw, transparent 0.9cqw 2.6cqw);
+  }
+  [data-console="snes"] .side-top {
+    left: 9%;
+    right: 9%;
   }
   .card::after,
   .card::before {
@@ -3633,7 +3664,7 @@
     flex: none;
     width: 112px;
     margin: 16px 6px 4px;
-    aspect-ratio: 1.06;
+    aspect-ratio: var(--ratio, 1.06);
     container-type: inline-size;
     perspective: 700px;
   }

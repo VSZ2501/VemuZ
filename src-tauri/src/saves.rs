@@ -62,8 +62,9 @@ impl SaveLayout {
 /// Dossier et nom de base (sans extension) utilisés par l'émulateur pour ce jeu.
 fn rom_base(game: &Path) -> Option<(PathBuf, String)> {
     let dir = game.parent()?.to_path_buf();
+    // Archive DS : la ROM qu'elle contient ; autre archive (Super Nintendo) : le nom de l'archive
     let name = if archive::is_archive(game) {
-        archive::first_nds_name(game)?
+        archive::first_nds_name(game).unwrap_or(game.file_name()?.to_string_lossy().into_owned())
     } else {
         game.file_name()?.to_string_lossy().into_owned()
     };

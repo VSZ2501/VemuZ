@@ -48,6 +48,20 @@ export const CODECS: Record<string, Codec> = {
     keyNote:
       "L'avance rapide va aussi vite que ton PC le permet. Accélérer et Ralentir changent la vitesse du jeu par paliers (réglage Vitesse du jeu, dans Avancé).",
   },
+  // Snes9x code ses touches comme DeSmuME (codes Windows, manette 0x8000 | n° << 8 | code)
+  snes9x: {
+    keyFromEvent: toVk,
+    keyName: vkName,
+    keySuggested: VK_SUGGESTED,
+    padFromInput: toDi,
+    padName: diName,
+    padSuggested: diSuggested,
+    shared: true,
+    bothDirections: false,
+    directions: true,
+    keyNote:
+      "L'avance rapide va aussi vite que ton PC le permet. Accélérer et Ralentir changent la vitesse du jeu par paliers.",
+  },
   azahar: {
     keyFromEvent: toQt,
     keyName: qtName,

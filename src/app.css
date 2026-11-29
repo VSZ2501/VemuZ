@@ -38,6 +38,7 @@
   /* Plastique des cartouches : face, dessus éclairé, tranches dans l'ombre, stries */
   --cart-body: #232b45;
   --cart-body-3ds: #2a2f4b;
+  --cart-body-snes: #2c3349;
   --cart-top: #333d60;
   --cart-edge: #151a2c;
   --cart-ridge: #3a4568;
@@ -74,6 +75,7 @@
   --shadow: rgba(13, 17, 32, 0.18);
   --cart-body: #d7dcea;
   --cart-body-3ds: #cfd4e6;
+  --cart-body-snes: #c7ccd8;
   --cart-top: #eef1f8;
   --cart-edge: #aab2c7;
   --cart-ridge: #b9c1d4;

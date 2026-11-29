@@ -6,9 +6,12 @@ mod emulator;
 mod ini;
 mod melonds;
 mod melonds_config;
+mod nointro;
 mod rom;
 mod rom3ds;
+mod romsnes;
 mod saves;
+mod snes9x;
 mod storage;
 mod titles;
 

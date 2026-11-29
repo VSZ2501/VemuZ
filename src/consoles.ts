@@ -15,7 +15,12 @@ export type ConsoleInfo = {
   slot?: number;
   /** Écran principal [x, y, largeur, hauteur] : la jaquette du jeu s'y affiche au démarrage */
   screen?: [number, number, number, number];
+  /** Proportion largeur / hauteur de sa cartouche (1,06 par défaut, cartouche DS) */
+  cart?: number;
 };
+
+/** Proportion de la cartouche d'une console. */
+export const cartRatio = (id: string) => CONSOLES.find((c) => c.id === id)?.cart ?? 1.06;
 
 export const CONSOLES: ConsoleInfo[] = [
   {
@@ -34,7 +39,12 @@ export const CONSOLES: ConsoleInfo[] = [
     id: "snes",
     name: "Super Nintendo",
     year: 1990,
+    files: ["sfc", "smc"],
     draw: `<path d="M8 20q0-6 6-6h36q6 0 6 6v12q0 6-6 6H14q-6 0-6-6z"/><rect x="22" y="10" width="20" height="8" rx="1.5"/><circle cx="17" cy="29" r="2"/><circle cx="47" cy="29" r="2"/>`,
+    // Pas d'écran : c'est le voyant d'alimentation qui s'allume ; la cartouche entre par le dessus
+    screens: `<circle cx="17" cy="29" r="2"/>`,
+    slot: 10,
+    cart: 1.25,
   },
   {
     id: "n64",

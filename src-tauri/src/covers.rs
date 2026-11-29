@@ -1,4 +1,4 @@
-use crate::{storage, titles, AppState};
+use crate::{nointro, storage, titles, AppState};
 use serde::Serialize;
 use std::collections::HashMap;
 use std::fs;
@@ -121,7 +121,61 @@ pub fn fetch(url: &str, dest: &Path, valid: fn(&Path) -> bool) -> Fetch {
     result
 }
 
-fn download(dir: &Path, console: &str, code: &str) -> Fetch {
+fn is_png(path: &Path) -> bool {
+    let mut magic = [0u8; 4];
+    fs::File::open(path).and_then(|mut f| f.read_exact(&mut magic)).is_ok() && &magic == b"\x89PNG"
+}
+
+/// Réduit une image (PNG de 512 px chez libretro) en JPEG de 320 px de large, avec le PowerShell
+/// intégré à Windows (System.Drawing), sans dépendance. Faux si la conversion a échoué.
+fn shrink_to_jpeg(src: &Path, dest: &Path) -> bool {
+    let quote = |p: &Path| format!("'{}'", p.to_string_lossy().replace('\'', "''"));
+    let script = format!(
+        "& {{ param($s, $d) Add-Type -AssemblyName System.Drawing; $i = [System.Drawing.Image]::FromFile($s); \
+         $w = [Math]::Min(320, $i.Width); $h = [int]($i.Height * $w / $i.Width); \
+         $b = New-Object System.Drawing.Bitmap $w, $h; $g = [System.Drawing.Graphics]::FromImage($b); \
+         $g.InterpolationMode = 'HighQualityBicubic'; $g.DrawImage($i, 0, 0, $w, $h); \
+         $c = [System.Drawing.Imaging.ImageCodecInfo]::GetImageEncoders() | Where-Object {{ $_.MimeType -eq 'image/jpeg' }}; \
+         $p = New-Object System.Drawing.Imaging.EncoderParameters 1; \
+         $p.Param[0] = New-Object System.Drawing.Imaging.EncoderParameter([System.Drawing.Imaging.Encoder]::Quality, [long]85); \
+         $b.Save($d, $c, $p); $g.Dispose(); $b.Dispose(); $i.Dispose() }} {} {}",
+        quote(src),
+        quote(dest)
+    );
+    let mut cmd = Command::new("powershell");
+    cmd.args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", &script]);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // pas de fenêtre console
+    }
+    cmd.status().is_ok_and(|s| s.success()) && is_jpeg(dest)
+}
+
+/// Jaquette d'une base No-Intro : PNG téléchargé, réduit en JPEG (ou gardé tel quel si la réduction échoue).
+fn download_nointro(dir: &Path, console: &str, code: &str, name: &str) -> Fetch {
+    let Some(url) = nointro::cover_url(console, name) else { return Fetch::NotFound };
+    let k = key(console, code);
+    let png = dir.join(format!("{k}.png"));
+    let jpg = dir.join(format!("{k}.jpg"));
+    if let Some(parent) = jpg.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let result = fetch(&url, &png, is_png);
+    if let Fetch::Done = result
+        && !shrink_to_jpeg(&png, &jpg)
+    {
+        // Le navigateur reconnaît une image PNG même nommée .jpg
+        let _ = fs::copy(&png, &jpg);
+    }
+    let _ = fs::remove_file(&png);
+    result
+}
+
+fn download(dir: &Path, console: &str, code: &str, name: Option<&str>) -> Fetch {
+    if nointro::covers(console) {
+        return name.map_or(Fetch::NotFound, |n| download_nointro(dir, console, code, n));
+    }
     let Some(tdb) = tdb_console(console) else { return Fetch::NotFound };
     let dest = dir.join(format!("{}.jpg", key(console, code)));
     if let Some(parent) = dest.parent() {
@@ -144,18 +198,20 @@ fn marker_fresh(path: &Path) -> bool {
         .is_some_and(|age| age < RETRY_AFTER)
 }
 
-/// Prochain jeu (console, code) sans jaquette ni marqueur d'absence récent.
-fn next_pending(app: &AppHandle, dir: &Path) -> Option<(String, String)> {
+/// Prochain jeu (console, code, nom No-Intro) sans jaquette ni marqueur d'absence récent.
+/// Pour les consoles No-Intro, seulement les jeux reconnus dans la base (leur nom donne l'adresse).
+fn next_pending(app: &AppHandle, dir: &Path) -> Option<(String, String, Option<String>)> {
     let state = app.state::<AppState>();
     let games = state.games.lock().unwrap();
     games
         .iter()
-        .filter(|g| !g.code.is_empty() && tdb_console(&g.console).is_some())
+        .filter(|g| !g.code.is_empty())
+        .filter(|g| tdb_console(&g.console).is_some() || (nointro::covers(&g.console) && g.db_name.is_some()))
         .find(|g| {
             let k = key(&g.console, &g.code);
             !dir.join(format!("{k}.jpg")).exists() && !marker_fresh(&dir.join(format!("{k}.none")))
         })
-        .map(|g| (g.console.clone(), g.code.clone()))
+        .map(|g| (g.console.clone(), g.code.clone(), g.db_name.clone()))
 }
 
 /// Lance le téléchargement en arrière-plan (un seul worker à la fois, un jeu à la fois).
@@ -182,13 +238,18 @@ fn run(app: &AppHandle) {
         let _ = app.emit("covers-error", "curl introuvable : jaquettes et titres indisponibles.");
         return;
     }
-    if titles::apply(app) {
+    if let Some(Fetch::NoCurl) = nointro::refresh(app) {
+        let _ = app.emit("covers-error", "curl introuvable : jaquettes et titres indisponibles.");
+        return;
+    }
+    // Deux bases à appliquer : pas de court-circuit, les deux doivent passer
+    if titles::apply(app) | nointro::apply(app) {
         let _ = app.emit("games-updated", ());
     }
     while !app.state::<AppState>().running.load(Ordering::SeqCst) {
-        let Some((console, code)) = next_pending(app, &dir) else { break };
+        let Some((console, code, name)) = next_pending(app, &dir) else { break };
         let k = key(&console, &code);
-        match download(&dir, &console, &code) {
+        match download(&dir, &console, &code, name.as_deref()) {
             Fetch::Done => {
                 let path = dir.join(format!("{k}.jpg")).to_string_lossy().into_owned();
                 let _ = app.emit("cover-ready", CoverReady { code: k, path });

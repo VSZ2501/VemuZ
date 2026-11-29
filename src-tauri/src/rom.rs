@@ -1,4 +1,4 @@
-use crate::{archive, rom3ds};
+use crate::{archive, rom3ds, romsnes};
 use serde::{Deserialize, Serialize};
 use std::fs::File;
 use std::io::Read;
@@ -36,6 +36,9 @@ pub struct Game {
     /// Identifiant 3DS sur 16 chiffres hexadécimaux (repère le dossier de sauvegarde)
     #[serde(default)]
     pub title_id: Option<String>,
+    /// Nom exact dans la base No-Intro de libretro (Super Nintendo) : sert à retrouver la jaquette
+    #[serde(default)]
+    pub db_name: Option<String>,
 }
 
 fn default_console() -> String {
@@ -60,6 +63,13 @@ impl Game {
 pub fn read_game(path: &Path) -> Option<Game> {
     if rom3ds::is_3ds(path) {
         return read_3ds(path);
+    }
+    // Super Nintendo : fichier .sfc ou .smc, ou archive .zip qui en contient un (sinon : jeu DS)
+    if romsnes::is_snes(path) || archive::is_archive(path) {
+        let info = romsnes::read(path);
+        if info.is_some() || romsnes::is_snes(path) {
+            return read_snes(path, info);
+        }
     }
     let header = if archive::is_archive(path) {
         if archive::nds_count(path) == 0 {
@@ -99,6 +109,7 @@ pub fn read_game(path: &Path) -> Option<Game> {
         console: "ds".into(),
         encrypted: false,
         title_id: None,
+        db_name: None,
     })
 }
 
@@ -119,6 +130,29 @@ fn read_3ds(path: &Path) -> Option<Game> {
         console: "3ds".into(),
         encrypted: info.encrypted,
         title_id: info.title_id,
+        db_name: None,
+    })
+}
+
+/// Jeu Super Nintendo : identifié par son CRC32 (le titre complet et la jaquette viennent de la base No-Intro),
+/// titre interne ou nom du fichier en attendant.
+fn read_snes(path: &Path, info: Option<romsnes::Info>) -> Option<Game> {
+    let info = info?;
+    let stem = path.file_stem()?.to_string_lossy().into_owned();
+    Some(Game {
+        path: path.to_string_lossy().into_owned(),
+        title: info.title.unwrap_or(stem),
+        code: info.crc,
+        db_title: None,
+        custom_title: None,
+        last_played: None,
+        play_time: 0,
+        favorite: false,
+        franchise: None,
+        console: "snes".into(),
+        encrypted: false,
+        title_id: None,
+        db_name: None,
     })
 }
 
@@ -158,5 +192,5 @@ pub fn is_nds(path: &Path) -> bool {
 
 /// Fichier que VemuZ sait ajouter : ROM .nds, archive .zip / .7z (DS), jeu 3DS.
 pub fn is_supported(path: &Path) -> bool {
-    is_nds(path) || archive::is_archive(path) || rom3ds::is_3ds(path)
+    is_nds(path) || archive::is_archive(path) || rom3ds::is_3ds(path) || romsnes::is_snes(path)
 }
